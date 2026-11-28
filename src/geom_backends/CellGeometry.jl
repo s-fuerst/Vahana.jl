@@ -91,6 +91,14 @@ function _grid_cell_key(
     cell_id
 end
 
+function _grid_cell_key(
+    geometry::GridCellGeometry{N},
+    position::NTuple{N,T},
+) where {N,T<:SupportedGridCoordinate}
+    _grid_cell_key(geometry, SVector{N,T}(position))
+end
+
+
 """
 Prepared geometry for a continuous space. `widths` holds the effective cell
 widths after dividing each axis into equal cells. `cell_counts` and
@@ -180,3 +188,11 @@ function _continuous_cell_key(
     end
     cell_id
 end
+
+"""
+Map an in-bounds position to its zero-based linear cell ID, dispatching on
+the layout's geometry type.
+"""
+_cell_key(geometry::GridCellGeometry, position) = _grid_cell_key(geometry, position)
+_cell_key(geometry::ContinuousCellGeometry, position) =
+    _continuous_cell_key(geometry, position)

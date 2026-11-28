@@ -94,6 +94,7 @@ end
     @test registration.backend.cell_index === :auto
     @test static.layout === :dense
     @test static.geometry.cell_counts == (5, 5)
+    @test static.cuts == Vahana._node_cell_cuts(UInt64(24), mpi.shmsize)
     @test_throws ArgumentError Vahana.geom_prepared_type(registration)
 
     explicit = GeometricNeighborhood(space, position, A, A; radius=2, cell_size=4)
@@ -182,7 +183,8 @@ end
     space = GridSpace(((0, 65_536),))
     geometry = Vahana.GridCellGeometry(space, 1.0)
     layout = Vahana._node_cell_layout(NodeSharedCellList(), geometry.max_cell_id)
-    static_data = Vahana.NodeCellStaticData(geometry, layout)
+    cuts = Vahana._node_cell_cuts(geometry.max_cell_id, mpi.shmsize)
+    static_data = Vahana.NodeCellStaticData(geometry, layout, cuts)
 
     @test layout === :auto
     @test Vahana._node_cell_layout(static_data, 0) === :sparse
@@ -190,10 +192,34 @@ end
     @test Vahana._node_cell_layout(static_data, 16_385) === :dense
     @test Vahana._node_cell_layout(static_data, typemax(Int)) === :dense
 
-    dense = Vahana.NodeCellStaticData(geometry, :dense)
-    sparse = Vahana.NodeCellStaticData(geometry, :sparse)
+    dense = Vahana.NodeCellStaticData(geometry, :dense, cuts)
+    sparse = Vahana.NodeCellStaticData(geometry, :sparse, cuts)
     @test Vahana._node_cell_layout(dense, 0) === :dense
     @test Vahana._node_cell_layout(sparse, typemax(Int)) === :sparse
+end
+
+@testset "NodeSharedCellList cell ownership" begin
+    cuts = Vahana._node_cell_cuts(UInt64(9), 3)
+    @test cuts == UInt128[0, 4, 7, 10]
+    @test [Vahana._node_cell_owner(cuts, UInt64(k)) for k in 0:9] ==
+        [0, 0, 0, 0, 1, 1, 1, 2, 2, 2]
+
+    cuts = Vahana._node_cell_cuts(UInt64(1), 4)
+    @test cuts == UInt128[0, 1, 2, 2, 2]
+    @test Vahana._node_cell_owner(cuts, UInt64(0)) == 0
+    @test Vahana._node_cell_owner(cuts, UInt64(1)) == 1
+    @test_throws ArgumentError Vahana._node_cell_owner(cuts, UInt64(2))
+
+    max_key = typemax(UInt64)
+    midpoint = UInt64(1) << 63
+    cuts = Vahana._node_cell_cuts(max_key, 2)
+    @test cuts == UInt128[0, midpoint, UInt128(1) << 64]
+    @test Vahana._node_cell_owner(cuts, midpoint - UInt64(1)) == 0
+    @test Vahana._node_cell_owner(cuts, midpoint) == 1
+    @test Vahana._node_cell_owner(cuts, max_key) == 1
+
+    @test Vahana._node_cell_cuts(UInt64(0), 1) == UInt128[0, 1]
+    @test_throws ArgumentError Vahana._node_cell_cuts(UInt64(0), 0)
 end
 
 @testset "Independent agents in geometric neighborhoods" begin
@@ -263,4 +289,247 @@ end
         state
     end
     finish_simulation!(empty_sim)
+end
+
+struct CellCollectMortal
+    pos::NTuple{2,Int}
+    label::Int
+end
+
+struct CellCollectImmortal
+    pos::NTuple{2,Int}
+    label::Int
+end
+
+struct CellCollectEmptyProjection end
+
+@testset "NodeSharedCellList rank-local collection" begin
+    mortal, immortal = CellCollectMortal, CellCollectImmortal
+    fixture_types() = ModelTypes() |>
+        register_agenttype!(mortal) |>
+        register_agenttype!(immortal, :Immortal) |>
+        register_edgetype!(GeomTestEdge)
+
+    # The shared index is not needed to exercise the local collection stage.
+    model = create_model(fixture_types(), "CellCollectTestModel")
+    types = fixture_types()
+    grid = GridSpace(((0, 4 * mpi.size - 1), (0, 3)))
+    position_calls = Int[]
+    project_calls = Int[]
+    posfunc(a) = (push!(position_calls, a.label); a.pos)
+    project(a) = (push!(project_calls, a.label); 10 * a.label)
+    keep(a) = !(a.label in (4, 7))
+
+    function register_collection(name, projection; neighbor_filter=nothing)
+        definition = GeometricNeighborhood(
+            grid, posfunc, mortal, [mortal, immortal];
+            radius=1, cell_size=2, project=projection, neighbor_filter,
+        )
+        register_geom_neighborhood!(types, name, definition; backend=NodeSharedCellList())
+        last(types.geom_neighborhoods)
+    end
+
+    projected = register_collection(:projected, project; neighbor_filter=keep)
+    no_projection = register_collection(:no_projection, _ -> nothing)
+    empty_projection = register_collection(:empty_projection, _ -> CellCollectEmptyProjection())
+    geometry = Vahana.geom_static_data(projected).geometry
+    local_cells(sim, registration, T) =
+        Vahana._node_cell_collect_local(sim, registration, geometry, T)
+
+    function check_cells(cells, expected)
+        @test Set(keys(cells)) == Set(keys(expected))
+        for (key, records) in cells
+            if haskey(expected, key)
+                wanted = expected[key]
+                @test records isa Vector
+                @test isconcretetype(eltype(records))
+                @test fieldtypes(eltype(records)) === typeof.(first(wanted))
+                @test length(records) == length(wanted)
+                actual = Set(ntuple(i -> getfield(r, i), fieldcount(typeof(r))) for r in records)
+                @test actual == Set(wanted)
+            end
+        end
+    end
+
+    empty_sim = create_simulation(model)
+    finish_init!(empty_sim; distribute=false)
+    @test isempty(local_cells(empty_sim, projected, mortal))
+    @test isempty(local_cells(empty_sim, projected, immortal))
+    @test isempty(position_calls)
+    @test isempty(project_calls)
+    finish_simulation!(empty_sim)
+
+    sim = create_simulation(model)
+    x = 4 * mpi.rank
+    p, q, r = (x, 0), (x, 2), (x + 2, 0)
+    first_id = add_agent!(sim, mortal(p, 1))
+    second_id = add_agent!(sim, mortal(p, 2))
+    add_agent!(sim, mortal(r, 3))
+    add_agent!(sim, mortal((x + 2, 2), 4))
+    upper_id = add_agent!(sim, mortal(q, 5))
+    immortal_id = add_agent!(sim, immortal(p, 6))
+    other_id = add_agent!(sim, immortal(r, 7))
+    finish_init!(sim; distribute=false)
+    apply!(sim, mortal, mortal, mortal) do state, _, _
+        state.label == 3 ? nothing : state
+    end
+
+    # The first axis varies fastest; each rank owns two x cells in this fixture.
+    key = UInt64(2 * mpi.rank)
+    upper_key = key + UInt64(2 * mpi.size)
+    vp, vq, vr = SVector(p), SVector(q), SVector(r)
+
+    check_cells(local_cells(sim, projected, mortal), Dict(
+        key => [(vp, first_id, 10), (vp, second_id, 20)],
+        upper_key => [(vq, upper_id, 50)],
+    ))
+    check_cells(local_cells(sim, projected, immortal), Dict(
+        key => [(vp, immortal_id, 60)],
+    ))
+    @test sort(position_calls) == [1, 2, 5, 6]
+    @test sort(project_calls) == [1, 2, 5, 6]
+
+    for registration in (no_projection, empty_projection)
+        check_cells(local_cells(sim, registration, immortal), Dict(
+            key => [(vp, immortal_id)],
+            (key + UInt64(1)) => [(vr, other_id)],
+        ))
+    end
+    finish_simulation!(sim)
+end
+
+@testset "NodeSharedCellList local packing" begin
+    V2 = SVector{2,Float64}
+    R = Vahana.NodeCellRecord{V2,Float64}
+    R0 = Vahana.NodeCellRecord0{V2}
+    rec(x, id) = R(SVector(x, 0.5), UInt64(id), Float64(id))
+    rec0(x, id) = R0(SVector(x, 0.5), UInt64(id))
+
+    @testset "one contribution per occupied cell" begin
+        cuts = Vahana._node_cell_cuts(UInt64(9), 2)
+        cells = Dict{UInt64,Vector{R}}()
+        r1 = rec(0.0, 1); r2 = rec(0.0, 2); r3 = rec(9.0, 3)
+        cells[UInt64(0)] = [r1, r2]
+        cells[UInt64(7)] = [r3]
+
+        packed = @inferred Vahana._node_cell_pack_local(cuts, [cells])
+        @test packed.header_starts == [1, 2, 3]
+        @test packed.record_starts == [1, 3, 4]
+        @test packed.headers == [(UInt64(0), UInt64(2)), (UInt64(7), UInt64(1))]
+        @test packed.records == [r1, r2, r3]
+    end
+
+    @testset "distinct types sharing a cell stay separate" begin
+        cuts = Vahana._node_cell_cuts(UInt64(9), 2)
+        a = Dict{UInt64,Vector{R}}(UInt64(3) => [rec(3.0, 1), rec(3.0, 2)])
+        b = Dict{UInt64,Vector{R}}(UInt64(3) => [rec(3.0, 3)])
+
+        packed = Vahana._node_cell_pack_local(cuts, [a, b])
+        # Two contributions with the same key, in type order.
+        @test packed.headers == [(UInt64(3), UInt64(2)), (UInt64(3), UInt64(1))]
+        @test packed.record_starts == [1, 4, 4]
+        @test packed.records[1:2] == a[UInt64(3)]
+        @test packed.records[3] == b[UInt64(3)][1]
+    end
+
+    @testset "empty owners and empty input" begin
+        cuts = Vahana._node_cell_cuts(UInt64(4), 3)
+        cells = Dict{UInt64,Vector{R}}()
+        cells[UInt64(0)] = [rec(0.0, 1)]
+        cells[UInt64(4)] = [rec(4.0, 2), rec(4.0, 3)]
+        cells[UInt64(2)] = [rec(2.0, 4)]
+
+        packed = Vahana._node_cell_pack_local(cuts, [cells])
+        @test packed.header_starts == [1, 2, 3, 4]
+        @test packed.record_starts == [1, 2, 3, 5]
+        @test packed.headers == [(UInt64(0), UInt64(1)), (UInt64(2), UInt64(1)),
+                                  (UInt64(4), UInt64(2))]
+        @test packed.records == [cells[UInt64(0)][1], cells[UInt64(2)][1],
+                                  cells[UInt64(4)]...]
+
+        empty = Dict{UInt64,Vector{R}}()
+        packed = Vahana._node_cell_pack_local(cuts, [empty])
+        @test isempty(packed.headers)
+        @test isempty(packed.records)
+        @test packed.header_starts == [1, 1, 1, 1]
+        @test packed.record_starts == [1, 1, 1, 1]
+    end
+
+    @testset "zero-byte records" begin
+        cuts = Vahana._node_cell_cuts(UInt64(9), 2)
+        cells = Dict{UInt64,Vector{R0}}(UInt64(5) => [rec0(5.0, 1), rec0(5.0, 2)])
+        packed = @inferred Vahana._node_cell_pack_local(cuts, [cells])
+        @test packed.headers == [(UInt64(5), UInt64(2))]
+        @test packed.records == cells[UInt64(5)]
+    end
+
+    @testset "type order is preserved, record blocks align with headers" begin
+        cuts = Vahana._node_cell_cuts(UInt64(9), 2)
+        a = Dict{UInt64,Vector{R}}()
+        a[UInt64(4)] = [rec(4.0, 1)]
+        a[UInt64(1)] = [rec(1.0, 2)]
+        b = Dict{UInt64,Vector{R}}()
+        b[UInt64(2)] = [rec(2.0, 3)]
+
+        packed = Vahana._node_cell_pack_local(cuts, [a, b])
+        # All contributions of type a precede those of type b.
+        @test Set(packed.headers[1:2]) ==
+            Set([(UInt64(4), UInt64(1)), (UInt64(1), UInt64(1))])
+        @test packed.headers[3] == (UInt64(2), UInt64(1))
+        # Each header must describe the record block at the current position.
+        expected = merge(a, b)
+        i = 1
+        for (key, n) in packed.headers
+            stop = i + Int(n) - 1
+            @test packed.records[i:stop] == expected[key]
+            i = stop + 1
+        end
+        @test i == length(packed.records) + 1
+    end
+
+    @testset "ownership boundaries at the largest cell IDs" begin
+        mid = UInt64(1) << 63
+        cuts = Vahana._node_cell_cuts(typemax(UInt64), 2)
+        @test cuts == UInt128[0, UInt128(mid), UInt128(1) << 64]
+        cells = Dict{UInt64,Vector{R}}()
+        cells[UInt64(0)] = [rec(0.0, 1)]
+        cells[mid - 1] = [rec(1.0, 2)]
+        cells[mid] = [rec(2.0, 3)]
+        cells[typemax(UInt64)] = [rec(3.0, 4)]
+
+        packed = Vahana._node_cell_pack_local(cuts, [cells])
+        @test packed.header_starts == [1, 3, 5]
+        @test packed.record_starts == [1, 3, 5]
+        # Owner 0 receives the lower two cells, owner 1 the upper two.
+        @test Set(packed.headers[1:2]) ==
+            Set([(UInt64(0), UInt64(1)), (mid - 1, UInt64(1))])
+        @test Set(packed.headers[3:4]) ==
+            Set([(mid, UInt64(1)), (typemax(UInt64), UInt64(1))])
+    end
+
+    @testset "packed records are copies" begin
+        cuts = Vahana._node_cell_cuts(UInt64(9), 2)
+        cells = Dict{UInt64,Vector{R}}(UInt64(0) => [rec(0.0, 1)])
+        packed = Vahana._node_cell_pack_local(cuts, [cells])
+        cells[UInt64(0)][1] = rec(0.0, 99)
+        @test packed.records[1] == rec(0.0, 1)
+    end
+end
+
+@testset "NodeSharedCellList receive layout" begin
+    Aint = Vahana.MPI.API.MPI_Aint
+    limit = typemax(Int) ÷ 8
+
+    (displs, total) = Vahana._node_cell_recv_layout([3, 4, 0], 8)
+    @test total == 7
+    @test displs == [Aint(0), Aint(3), Aint(7)]
+
+    # Valid at the representable boundary, without allocating payloads.
+    (displs, total) = Vahana._node_cell_recv_layout([limit], 8)
+    @test total == limit
+    @test displs == [Aint(0)]
+
+    @test_throws OverflowError Vahana._node_cell_recv_layout([limit + 1], 8)
+    @test_throws OverflowError Vahana._node_cell_recv_layout([limit, 1], 8)
+    @test_throws OverflowError Vahana._node_cell_recv_layout([1, -1], 8)
 end
