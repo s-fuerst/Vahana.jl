@@ -15,8 +15,11 @@ function geom_projection_type end
 # Shared query machinery. The backend owns the hit source; this iterator
 # reads only the requested result (ID, projection, or pair) for each hit.
 struct GeomNeighborIterator{T,R,H,F}
+    # Neighborhood runtime holding the prepared data used by the accessor.
     runtime::R
+    # Backend-provided iterable of exact hit indices, possibly computed lazily.
     hits::H
+    # Reads the ID, projection, or pair from the runtime for a given hit index.
     read_hit::F
 end
 

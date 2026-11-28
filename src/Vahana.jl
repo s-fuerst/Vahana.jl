@@ -173,9 +173,11 @@ include("Edge.jl")
 include("MPI.jl")
 
 include("GeometricSpace.jl")
+include("geom_backends/CellGeometry.jl")
 include("GeometricNeighborhood.jl")
 include("GeometricMethods.jl")
 include("geom_backends/ReplicatedKDTree.jl")
+include("geom_backends/NodeSharedCellList.jl")
 
 include("ModelTypes.jl")
 

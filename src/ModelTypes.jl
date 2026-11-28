@@ -299,7 +299,7 @@ function register_geom_neighborhood!(
     types::ModelTypes,
     name::Symbol,
     definition::T;
-    backend::ReplicatedKDTree=ReplicatedKDTree(),
+    backend::GeometricBackend=ReplicatedKDTree(),
 ) where {T<:GeometricNeighborhood}
     @assert !(name in (registration.name for registration in types.geom_neighborhoods)) (
         "Geometric neighborhood $name is already registered"

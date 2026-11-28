@@ -58,6 +58,138 @@ space = ContinuousSpace([(0,10),(0,10)])
     @test_throws AssertionError register_geom_neighborhood!(gridtypes, :mixed, mixed)
 end
 
+@testset "Geometric neighborhood cell size" begin
+    default_width = GeometricNeighborhood(space, position, A, A; radius=2)
+    @test default_width.radius === 2.0
+    @test default_width.cell_size === 2.0
+
+    for width in (0.5, 2.0, 8.0)
+        definition = GeometricNeighborhood(space, position, A, A; radius=2, cell_size=width)
+        @test definition.radius === 2.0
+        @test definition.cell_size === width
+    end
+
+    grid_space = GridSpace(((0, 9), (0, 9)))
+    grid = GeometricNeighborhood(grid_space, position, G, G; radius=0)
+    @test grid.radius === 0.0
+    @test grid.cell_size === 1.0
+
+    for invalid_width in (0.0, -1.0, Inf, NaN)
+        @test_throws ArgumentError GeometricNeighborhood(
+            space, position, A, A; cell_size=invalid_width,
+        )
+    end
+end
+
+@testset "NodeSharedCellList registration and geometry" begin
+    types = ModelTypes() |> register_agenttype!(A) |> register_agenttype!(G)
+
+    continuous = GeometricNeighborhood(space, position, A, A; radius=2)
+    @test register_geom_neighborhood!(
+        types, :default_width, continuous; backend=NodeSharedCellList(),
+    ) === types
+    registration = last(types.geom_neighborhoods)
+    static = @inferred Vahana.geom_static_data(registration)
+    @test typeof(static) === Vahana.geom_static_type(registration)
+    @test registration.backend.cell_index === :auto
+    @test static.layout === :dense
+    @test static.geometry.cell_counts == (5, 5)
+    @test_throws ArgumentError Vahana.geom_prepared_type(registration)
+
+    explicit = GeometricNeighborhood(space, position, A, A; radius=2, cell_size=4)
+    @test (types |> register_geom_neighborhood!(
+        :explicit_width, explicit; backend=NodeSharedCellList(cell_index=:sparse),
+    )) === types
+    registration = last(types.geom_neighborhoods)
+    @test registration.definition.radius === 2.0
+    @test Vahana.geom_static_data(registration).geometry.cell_counts == (2, 2)
+
+    grid_space = GridSpace(((0, 9), (0, 9)))
+    grid = GeometricNeighborhood(
+        grid_space, position, G, G; radius=0, cell_size=2, project=_ -> nothing,
+    )
+    register_geom_neighborhood!(types, :grid, grid; backend=NodeSharedCellList(cell_index=:dense))
+    registration = last(types.geom_neighborhoods)
+    @test registration.project_type === Nothing
+    @test Vahana.geom_static_data(registration).geometry.cell_counts == (5, 5)
+
+    for radius in (0.0, -1.0, Inf, NaN)
+        invalid = GeometricNeighborhood(space, position, A, A; radius, cell_size=1.0)
+        @test_throws ArgumentError register_geom_neighborhood!(
+            types, :invalid_radius, invalid; backend=NodeSharedCellList(),
+        )
+    end
+
+    @test_throws ArgumentError register_geom_neighborhood!(
+        types, :invalid_layout, continuous; backend=NodeSharedCellList(cell_index=:other),
+    )
+
+    nonbits = GeometricNeighborhood(space, position, A, A; project=a -> [a.pos[1]])
+    @test_throws ArgumentError register_geom_neighborhood!(
+        types, :invalid_projection, nonbits; backend=NodeSharedCellList(),
+    )
+end
+
+@testset "NodeSharedCellList static layout" begin
+    auto = NodeSharedCellList()
+    dense = NodeSharedCellList(cell_index=:dense)
+    sparse = NodeSharedCellList(cell_index=:sparse)
+    layout(backend, cells) = Vahana._node_cell_layout(backend, UInt64(cells - 1))
+
+    @test layout(auto, 65_536) === :dense
+    @test layout(auto, 65_537) === :auto
+    @test layout(auto, 127_999_999) === :auto
+    @test layout(auto, 128_000_000) === :auto
+    @test layout(dense, 128_000_000) === :dense
+    @test layout(sparse, 1) === :sparse
+    @test Vahana._node_cell_layout(auto, typemax(UInt64)) === :sparse
+    @test_throws ArgumentError Vahana._node_cell_layout(dense, typemax(UInt64))
+end
+
+@testset "NodeSharedCellList dense memory check" begin
+    last_id = UInt64(3)
+    required_bytes = 5 * sizeof(Int)
+    free_bytes = 20 * required_bytes
+    total_bytes = 2 * free_bytes
+
+    @test_logs Vahana._check_dense_index_memory(:nearby, last_id, total_bytes, free_bytes + 1)
+    @test_logs Vahana._check_dense_index_memory(:nearby, last_id, required_bytes, 0)
+    @test_logs Vahana._check_dense_index_memory(:nearby, last_id, 0, 0)
+
+    warning = "Geometric neighborhood 'nearby' may use a significant amount of memory on this node: " *
+              "at least $required_bytes bytes with the current settings, with $free_bytes bytes currently free. " *
+              "To reduce memory use, increase cell_size or set cell_index=:sparse."
+    @test_logs (:warn, warning) Vahana._check_dense_index_memory(
+        :nearby, last_id, total_bytes, free_bytes,
+    )
+
+    too_little_ram = required_bytes - 1
+    message = "Geometric neighborhood 'nearby' cannot fit in RAM on this node with the current settings. " *
+              "It requires at least $required_bytes bytes, but this node reports only $too_little_ram bytes of total RAM. " *
+              "Increase cell_size or set cell_index=:sparse."
+    @test_throws ArgumentError(message) Vahana._check_dense_index_memory(
+        :nearby, last_id, too_little_ram, 0,
+    )
+end
+
+@testset "NodeSharedCellList adaptive layout" begin
+    space = GridSpace(((0, 65_536),))
+    geometry = Vahana.GridCellGeometry(space, 1.0)
+    layout = Vahana._node_cell_layout(NodeSharedCellList(), geometry.max_cell_id)
+    static_data = Vahana.NodeCellStaticData(geometry, layout)
+
+    @test layout === :auto
+    @test Vahana._node_cell_layout(static_data, 0) === :sparse
+    @test Vahana._node_cell_layout(static_data, 16_384) === :sparse
+    @test Vahana._node_cell_layout(static_data, 16_385) === :dense
+    @test Vahana._node_cell_layout(static_data, typemax(Int)) === :dense
+
+    dense = Vahana.NodeCellStaticData(geometry, :dense)
+    sparse = Vahana.NodeCellStaticData(geometry, :sparse)
+    @test Vahana._node_cell_layout(dense, 0) === :dense
+    @test Vahana._node_cell_layout(sparse, typemax(Int)) === :sparse
+end
+
 @testset "Independent agents in geometric neighborhoods" begin
     types = ModelTypes() |> register_agenttype!(A, :Independent) |> register_agenttype!(B)
 
@@ -97,6 +229,8 @@ geom_test_nearby(sim) = sim.geom_neighborhoods.nearby
 
     @test fieldtype(typeof(sim), :geom_neighborhoods) === typeof(sim.geom_neighborhoods)
     nearby = @inferred geom_test_nearby(sim)
+    @test fieldtype(typeof(nearby), :static_data) === Nothing
+    @test nearby.static_data === nothing
     @test nearby !== other.geom_neighborhoods.nearby
     @test nearby.prepared === nothing
     @test other.geom_neighborhoods.nearby.prepared === nothing

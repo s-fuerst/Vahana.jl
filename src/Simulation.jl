@@ -303,6 +303,8 @@ function create_simulation(model::Model,
         deepcopy(gstrukt())
     end
 
+    # The generated constructor supplies the geom_neighborhoods default.
+    # It creates each runtime and initializes its static_data for this simulation.
     sim::Simulation = @eval $(Symbol(model.name))(
         model = $model,
         name = $name,

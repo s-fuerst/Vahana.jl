@@ -31,7 +31,7 @@ Objective of the first usable version:
 | `register_agenttype!`, `register_edgetype!`, `register_param!`, `register_global!` | First argument `ModelTypes`; validation; return `types`; additional pipeable method | `register_geom_neighborhood!` follows this call pattern exactly |
 | `src/Simulation.jl`: `create_model` | `Expr`, `Base.@kwdef` and `eval` generate simulation type, parameter and global structure | Generate a model-named geometric field structure in the same way |
 | `src/Helpers.jl`: `simfield`, access macros | Direct access to generated fields | Resolve geometry names via field access, not search dictionaries in agent loop |
-| `create_simulation` | Instantiation of generated type and initialization of its fields | Create new geometric runtime fields per simulation with `prepared = nothing` |
+| `create_simulation` | Instantiation of generated type and initialization of its fields | Create new geometric runtimes with `static_data` initialized from the registration and `prepared = nothing` |
 
 Dynamic vectors and optionally dictionaries are allowed during registration and outer preparation. They must not replace the concretely typed storage used within a transition for searching.
 
@@ -44,7 +44,7 @@ Dynamic vectors and optionally dictionaries are allowed during registration and 
 - `AgentMethods.jl` uses `MPI.Win_allocate_shared`, `MPI.Win_shared_query`, `MPI.Win_fence` and explicitly `MPI.free`.
 - Even in single-process case, existing agent code uses MPI shared-memory operations. The first geometric backend itself does not require additional shared-memory windows: it holds private KD-tree and neighbor data. Existing agent windows remain unchanged.
 - `create_simulation` explicitly avoids parallel simulation finalizers. New collective releases must also not be left to the garbage collector.
-- `copy_simulation` copies state and explicitly repairs existing agent windows. Add a check of `sim.intransition` at the beginning of the function: copying during an `apply!` is generally rejected with a comprehensible error, regardless of whether geometric neighborhoods are selected. Geometric runtime data lives exclusively within `apply!`; thus, when copying outside a transition is allowed, `prepared = nothing`. Temporary geometry arrays, indices or future geometry windows must not be copied.
+- `copy_simulation` copies state and explicitly repairs existing agent windows. Add a check of `sim.intransition` at the beginning of the function: copying during an `apply!` is generally rejected with a comprehensible error, regardless of whether geometric neighborhoods are selected. The prepared snapshot lives exclusively within `apply!`; when copying outside a transition, `prepared = nothing`. Preserve `static_data`, but do not copy temporary arrays, indices, or MPI windows.
 
 ### 2.3 What Should Not Be Used as Template
 
@@ -139,7 +139,7 @@ For `geom_move` in GridSpace, compute the geometric intersection first, then rou
 
 ### B1. Definitions and Metadata
 
-- Create `GeometricNeighborhood` parametrically for space, `posfunc`, `neighbor_filter`, and projection. Agent types are stored in type vectors; radius and weight are stored as `Float64`. The pure position function on the readable snapshot must support all involved Query and Neighbor types.
+- Create `GeometricNeighborhood` parametrically for space, `posfunc`, `neighbor_filter`, and projection. Agent types are stored in type vectors; radius, cell size, and weight are stored as `Float64`. The pure position function on the readable snapshot must support all involved Query and Neighbor types.
 - Support `weight`, `project_type`, and defaults according to the API design.
 - Define `GeometricRegistration` as a registration descriptor with `name`, `definition`, `backend`, `coordinate_type`, and `project_type`. Store backend configuration and derived type parameters alongside the functional definition.
 - Add a vector `geom_neighborhoods::Vector{GeometricRegistration}` for named neighborhoods in `ModelTypes`, similar to `params` and `globals`.
@@ -173,13 +173,13 @@ Registration checks unique names and ensures all specified agent types are alrea
 
 ### C1. Model-named field structure
 
-Create a structure named `GeomNeighborhoods_<Modelname>` in `create_model` before the simulation type. Each registered symbol gets a field with a concrete `NeighborhoodRuntime{R,P}` type.
+Create a structure named `GeomNeighborhoods_<Modelname>` in `create_model` before the simulation type. Each registered symbol gets a field with a concrete `NeighborhoodRuntime{R,P,S}` type.
 
 Generate the structure following the existing `Expr`-/`@kwdef`-/`eval` pattern. The field definition in the simulation type must carry the generated concrete type, not an abstract geometry container.
 
-`NeighborhoodRuntime` contains exactly `registration::R` and `prepared::Union{Nothing,P}`. `R` already includes definition, backend configuration, and resolved types. `P` comes from `geom_prepared_type(registration)`.
+`NeighborhoodRuntime` contains `registration::R`, `prepared::Union{Nothing,P}`, and `static_data::S`. The registration contains the definition, backend configuration, and resolved coordinate and projection types. In `construct_geom_fields`, obtain `P` from `geom_prepared_type(registration)` and `S` from `geom_static_type(registration)`. This determines the generated field types without building the static data or a snapshot.
 
-`create_simulation` generates new runtime containers for each simulation. Do not embed a mutable runtime instance as a shared model default.
+When `create_simulation` instantiates a runtime through the generated field initializer, call `geom_static_data(registration)` once and initialize `prepared` to `nothing`. Both static hooks are independent of the simulation state and perform no MPI operations. A backend with no static data uses `Nothing` and `nothing`. Do not embed a mutable runtime instance as a shared model default. Static data stays available across calls to `apply!`; snapshots and their resources belong only in `prepared`.
 
 ### C2. Inferable name access
 
@@ -195,7 +195,7 @@ The public search API remains `(sim, id, :name)`, without additional transition 
 - Outside of a transition, `copy_simulation` must find `prepared = nothing` and create independent geometric containers. Since all temporary geometric data lives only within `apply!`, no copying strategy for active geometric resources or special checks for active geometric windows are required.
 - No temporary indices or windows persist in HDF5 snapshots; rebuild them upon restart based on the model.
 
-**Acceptance C:** concrete generated field types, inferable access with literal names from a transition, and no unintended shared simulation resources. The inference of search results is part of D.
+**Acceptance C:** concrete generated field types, inferable access with literal names from a transition, static data initialized once per simulation and retained across `apply!`, and no unintended shared simulation resources. The inference of search results is part of D.
 
 ## 7. Work Package D: Local snapshots and first KD-tree backend
 
@@ -255,23 +255,24 @@ Shared arrays:
 - sorted keys of occupied cells;
 - offsets of hit ranges per occupied cell.
 
-Cell keys and offsets have concrete fixed types, derived from dimension or safe index type. Search for a cell key e.g. via binary search. The layout requires memory depending on agents and occupied cells, not the entire volume of a possibly very finely discretized space.
+Both layouts use zero-based `UInt64` cell IDs in Julia array order. The sparse layout binary-searches the sorted IDs of occupied cells and uses memory proportional to the agents and occupied cells, not to the full grid. Dense additionally requires an addressable offset vector including its final sentinel.
 
 First build on one rank of the node and then publish as immutable index. Parallel index construction is a later optimization.
 
 ### E2. Cell geometry and candidates
 
-- Configure configurable positive cell size or set deterministic default.
-- Periodic axes consistently tile into their period; use effective cell widths for non-exactly divisible extent.
-- Assign the upper non-periodic boundary face of the last cell.
-- Implement an internal metric operation for conservative axis-wise search extent for a radius. For Euclidean, Cityblock and Chebyshev, the radius per axis suffices. The extent may include additional candidates but must not exclude actual hits; do not silently use Euclidean search extents for other metrics.
-- Determine candidates based on metric-specific search extent.
-- Normalize periodic cell numbers and visit each candidate cell at most once, even if the radius covers the period.
+The [cell-list concept](geometric_neighborhood_cell_list_concept.md) and [detailed implementation plan](geometric_neighborhood_cell_list_implementation_plan.md) define the backend design and stages.
+
+- Store the search `radius` and target `cell_size` in `GeometricNeighborhood` so that the cell-list backend and future partitioning can use the same definition. The constructor requires an explicit width to be finite and positive and uses it without reference to the radius. If omitted, use the radius or `1.0` for zero-radius `GridSpace`. The cell-list backend rejects zero radius in `ContinuousSpace` even with an explicit width.
+- Build cell geometry once per simulation in `geom_static_data`, from the space and resolved target width only. Store it in `runtime.static_data` and reuse it during preparation. Tile each axis using its effective cell width, and assign the upper non-periodic boundary face to the last cell.
+- Compute conservative coordinate intervals using the search radius and metric, then map the intervals to candidate cell ranges using the prepared geometry. For Euclidean, Cityblock and Chebyshev, the radius per axis suffices in exact arithmetic. Cover every intersected cell; do not assume that only adjacent cells are needed. Visit each periodic candidate cell at most once, even if the radius covers or exceeds the period.
 - Check exact distance and exclude self-ID before `geom_hits` outputs a hit index. A Cell-list hit iterator can perform this check while iterating through cells.
 - Test for zero radius, degenerate raster axes with only one raster point, and global empty population separately.
-- Do not allow integer overflow in cell keys or total counts.
+- Check the largest cell ID while building the static geometry. A grid with exactly `2^64` cells is valid even though its total cell count does not fit in `UInt64`; reject a larger grid with a diagnostic to increase `cell_size` without changing the search radius.
 
-Compare the Cell List against the same full reference and additionally against the already tested KD-tree backend.
+**Numerical support limits are intentional.** The initial cell-list backend only supports `GridSpace` bounds in `[-2^30, 2^30)`. This restriction does not apply to `GridSpace` itself. It limits each axis to at most `2^31` grid positions and keeps the cell-assignment product below `2^62`, so no separate overflow checks are needed for these calculations. Test both accepted endpoints and the first rejected bound on each side. Reject unsupported static geometry during simulation creation with a clear error even when assertions are disabled. For failures during collective backend preparation, propagate the error in a single-process run; in a multi-rank run, report the failing rank and call `MPI.Abort` rather than leaving peers waiting in a collective. Do not clamp or fall back to wider arithmetic.
+
+Compare the cell list against the same full reference and additionally against the already tested KD-tree backend on common inputs. Verify that a fixed radius yields the same hits for target widths smaller than, equal to, and larger than the radius, regardless of index layout.
 
 ### E3. Communication Architecture
 

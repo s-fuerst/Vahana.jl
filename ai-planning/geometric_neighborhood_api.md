@@ -218,7 +218,9 @@ finish_init!(sim)
 
 **The structural registration boundary is `create_model`, not `finish_init!`.** At this point, names, space and backend types, as well as internal coordinate and projection types must be fixed. Subsequent changes to registered definitions are not intended for the generated model.
 
-The backend is fixed per registered neighborhood. It is neither integrated into the domain-specific `GeometricNeighborhood` nor switched per `apply!`. `ReplicatedKDTree` is the provisional name of the first backend; KD-tree parameters such as `leafsize` and `reorder` belong to its configuration. The later-added `NodeSharedCellList`, for example, contains the cell size. Different model configurations are generated for backend comparisons.
+The backend is fixed per registered neighborhood. It is neither integrated into the domain-specific `GeometricNeighborhood` nor switched per `apply!`. `ReplicatedKDTree` is the provisional name of the first backend; KD-tree parameters such as `leafsize` and `reorder` belong to its configuration. Different model configurations are generated for backend comparisons.
+
+`GeometricNeighborhood` stores both `radius` and `cell_size`. The radius determines which neighbors match; the cell size sets the target width in coordinate units for cell-based consumers such as `NodeSharedCellList` and future spatial partitioning. `ReplicatedKDTree` ignores `cell_size`. It may be smaller than, equal to, or larger than the radius. An explicit value must be finite and strictly positive; it is never replaced by the radius. If omitted, use the positive search radius, or `1.0` for a zero-radius `GridSpace` neighborhood. The cell-list backend does not support a zero radius in `ContinuousSpace`, regardless of the cell size. Changing only `cell_size` may change preparation cost, memory use, query cost, or iteration order, but not which neighbors match.
 
 The KD-tree backend must fulfill the same spatial, metric, filter, and snapshot semantics. Supported combinations of the used search library are explicitly to be checked, especially mixed periodicity and narrow coordinate types. An unsupported combination requires correct internal backend adaptation or a clear error, not a silent change of search semantics.
 
@@ -232,19 +234,13 @@ Analogous to existing generated structures, `create_model` generates a structure
 sim.geom_neighborhoods.food
 ```
 
-Each neighborhood field contains its own runtime container:
+Each neighborhood field contains its own concrete `NeighborhoodRuntime{R,P,S}`:
 
-```julia
-mutable struct NeighborhoodRuntime{R<:GeometricRegistration,P}
-    registration::R
-    prepared::Union{Nothing,P}
-end
-```
+- `registration::R` contains the name, the `GeometricNeighborhood` definition, the concrete backend configuration, and the resolved coordinate and projection types.
+- `static_data::S` contains backend data derived solely from the registration and reused across `apply!` calls. It is `nothing` for `ReplicatedKDTree`; for `NodeSharedCellList` it includes the fixed cell geometry. It does not contain agent snapshots, search indices, or MPI resources.
+- `prepared::Union{Nothing,P}` holds the index and neighbor snapshot for one `apply!` call, including any MPI resources the backend needs. It is `nothing` before preparation and after release.
 
-- `registration` contains the name, the `GeometricNeighborhood` definition, the concrete backend configuration, and the resolved coordinate and projection types.
-- `prepared` bundles backend-dependent temporary search data: initially private replicated positions, IDs, projected states, and KD-tree; for the later shared-memory backend additionally shared arrays, Cell List, and MPI window management.
-- `P` is concretely determined by the registered definitions and the specified backend.
-- All runtime data is simulation-specific; different simulations of the same model do not share temporary search data.
+`construct_geom_fields`, called by `create_model`, determines only the types `S` and `P` through `geom_static_type` and `geom_prepared_type`. When `create_simulation` instantiates the generated runtime, it initializes `static_data` once via `geom_static_data` and sets `prepared` to `nothing`. Each simulation gets its own runtime container; releasing a snapshot does not clear or rebuild `static_data`.
 
 The concrete backend type is stored in `R = GeometricRegistration{D,B}`; it does not need to be additionally stored in `prepared`. Functions, spaces, and metrics are stored parametrically, not in abstractly typed fields like `Function` or `Any`.
 
@@ -339,19 +335,22 @@ This interface is Vahana-internal, not a public plugin API. The model continues 
 #### Adding a Backend
 
 1. Define and include a concrete subtype of `GeometricBackend` for the configuration under `src/geom_backends/`. The registration must accept this configuration and call backend validation after common type derivation.
-2. Define a concrete type for prepared data. It holds neighbor data or their views, the spatial index, and optionally MPI resources. `geom_prepared_type` must be able to determine this type during model building without collecting data or calling MPI. Even a globally empty neighborhood has a prepared state of this type during transition; `nothing` means "not prepared".
-3. Implement preparation, local hit set, result access, and deallocation according to the table below. Methods dispatch via registration or via the backend type in the concrete `NeighborhoodRuntime` type. The shared search code contains no query `if backend isa …`.
+2. Choose a concrete type for static data, or `Nothing` if the backend needs none. The type hook runs during model building; the value hook runs once per simulation. Neither hook may inspect simulation state or call MPI.
+3. Define a concrete type for prepared data. It holds neighbor data or their views, the spatial index, and optionally MPI resources. `geom_prepared_type` determines this type during model building without collecting data or calling MPI. Even a globally empty neighborhood has a prepared state of this type during transition; `nothing` means "not prepared".
+4. Implement preparation, local hit set, result access, and deallocation according to the table below. Methods dispatch via registration or via the backend type in the concrete `NeighborhoodRuntime` type. The shared search code contains no query `if backend isa …`.
 
 | Function | Contract |
 |---|---|
 | `geom_validate_backend(registration)` | Check backend-specific prerequisites at registration, such as supported space/metric combinations or restrictions on projection types. Clearly reject unsupported combinations; do not silently change search semantics. |
-| `geom_prepared_type(registration)` | Return the concrete type `P` for `NeighborhoodRuntime{R,P}`. `P` does not depend on population, rank, or hit count. |
-| `geom_prepare!(sim, runtime)` | Call the shared local collector, distribute neighbor data backend-dependently, build the index, and return a `P`. The shared lifecycle stores it in `runtime.prepared`. |
+| `geom_static_type(registration)` | Return the concrete type `S` of `runtime.static_data` during `construct_geom_fields`, without constructing the value. Backends without static data use `Nothing`. |
+| `geom_static_data(registration)` | Return an `S` derived solely from the registration when `create_simulation` instantiates the runtime. Backends without static data return `nothing`. |
+| `geom_prepared_type(registration)` | Return the concrete type `P` of the prepared snapshot in `NeighborhoodRuntime{R,P,S}`. `P` does not depend on population, rank, or hit count. |
+| `geom_prepare!(sim, runtime)` | Reuse `runtime.static_data` as needed, call the shared local collector, distribute neighbor data backend-dependently, build the index, and return a `P`. The shared lifecycle stores it in `runtime.prepared`. |
 | `geom_hits(runtime, id, position)` | Return an iterable source of **exact hit indices**, e.g., an index vector or a backend iterator. `id` is the ID of the searcher, `position` its search position. Radius, space, and metric come from the registration. No MPI communication, even during iteration. |
 | `geom_neighbor_id(runtime, index)` | Read the `AgentID` for the hit index without retrieving the projection. |
 | `geom_neighbor_projection(runtime, index)` | Read the projection for the hit index in the registered type `T`. |
 | `geom_neighbor_pair(runtime, index)` | Read `(AgentID, Projection)` for **the same** hit index as `Tuple{AgentID,T}`. The backend can load a shared data record once or read two arrays at the same index. No further spatial search occurs. |
-| `geom_release!(sim, runtime)` | Free backend resources while `runtime.prepared` is still available. Then, the shared lifecycle sets the field to `nothing`. |
+| `geom_release!(sim, runtime)` | Free backend resources while `runtime.prepared` is still available. Then the shared lifecycle sets `prepared` to `nothing`; `static_data` is unchanged. |
 
 #### Preparation and MPI
 
