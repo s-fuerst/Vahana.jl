@@ -67,10 +67,10 @@ Vahana uses a module with source files separated by concern. The proposal sticks
 |---|---|
 | `src/GeometricSpace.jl` (new) | Space types, coordinate normalization, metric contract, pure helper functions |
 | `src/GeometricNeighborhood.jl` | Domain-specific definition, `GeometricBackend`, registration descriptor and `NeighborhoodRuntime` |
-| `src/geom_backends/ReplicatedKDTree.jl` | Configuration present; private global replication, tree, exact hit indices and result accessors to be added |
+| `src/geom_backends/ReplicatedKDTree.jl` | Configuration present; private global replication, tree, and typed result iterators |
 | `src/geom_backends/NodeSharedCellList.jl` (later) | Configuration, shared cell index and same backend hooks |
 | `src/ModelTypes.jl` | Registration vectors, `register_geom_neighborhood!` and call to backend validation |
-| `src/GeometricMethods.jl` (new) | Local collector, shared search path, `GeomNeighborIterator` and six public search functions |
+| `src/GeometricMethods.jl` (new) | Local collector, shared query dispatch, and six public search functions |
 | `src/GeometricMPI.jl` (later) | Shared-memory construction, hierarchical replication, synchronization and release for the additional cell-list backend |
 | `src/Simulation.jl` | Generated geometric structure, simulation initialization, selection and lifecycle in `apply!` |
 | `src/Instrumentation.jl` | New phase/mechanism labels, registration and output of events |
@@ -225,9 +225,8 @@ Transfer the existing principle from `_agents_ids_states_and_edges`, `_get_ids_p
 - Encapsulate backend parameters `leafsize` and `reorder` in `ReplicatedKDTree`. Space, metric and periodicity come from the new space definition.
 - Keep search matrix and order of IDs/projections consistent. Test original indices used by the library, especially with `reorder = true`.
 - Implement `geom_prepared_type(registration)` for the concrete KD-tree state, also for empty populations. Specialize tree and array types via fixed registration, not store in `Any`. `geom_prepare!(sim, runtime)` returns this state.
-- Internally check candidates against exact spatial distance in `geom_hits(runtime, id, position)`, exclude self-ID and avoid periodic duplicates. Only output exact hit indices. The library may internally materialize an index vector for this.
-- Implement `geom_neighbor_id`, `geom_neighbor_projection` and `geom_neighbor_pair` in the backend. All read at given hit index without re-search. The pair variant accesses the backend layout directly.
-- Generate three specialized variants of `GeomNeighborIterator` from the same hit source in common code. Vector variants collect with `collect`. Check literal names with and without hits using `@inferred`, also in integrated `apply!` transitions.
+- Implement `geom_results(runtime, id, position, mode)` with exact spatial results, self-exclusion, and no periodic duplicates. The KD-tree adapter may keep index vectors internally.
+- Have the backend iterator yield the requested ID, projection, or pair directly from the matching batch, without another search. The shared vector variants use `collect`. Check literal names with and without hits using `@inferred`, also in integrated `apply!` transitions.
 
 **Compatibility check before implementation:** Current `_create_kdtree!` assumptions are insufficient for new API. In installed `NearestNeighbors`, especially check integer/narrow tree coordinates, multiple periodic axes, mixed periodicity and agreed metrics. Design a correct KD-tree adapter for unsupported periodic cases, e.g., normalized base positions with periodic query images and candidate deduplication. Separate broader working coordinates needed by the library from declared space/position storage types and expose their memory requirements.
 
@@ -241,7 +240,7 @@ Clearly report unsupported combinations in `geom_validate_backend(registration)`
 
 ## 8. Later work package E: node-local shared Cell List
 
-**This package starts only after successful testing of the new API with `ReplicatedKDTree`.** It adds another registrable backend with its own `prepared` type and same hooks. `GeomNeighborIterator` and the six public functions remain unchanged. Work packages F/G are already required for the first KD-tree backend.
+**This package starts only after successful testing of the new API with `ReplicatedKDTree`.** It adds another registrable backend with its own `prepared` type and same hooks. The six public functions remain unchanged; the backend supplies its own result iterator. Work packages F/G are already required for the first KD-tree backend.
 
 ### E1. Concrete index layout
 
@@ -266,7 +265,7 @@ The [cell-list concept](geometric_neighborhood_cell_list_concept.md) and [detail
 - Store the search `radius` and target `cell_size` in `GeometricNeighborhood` so that the cell-list backend and future partitioning can use the same definition. The constructor requires an explicit width to be finite and positive and uses it without reference to the radius. If omitted, use the radius or `1.0` for zero-radius `GridSpace`. The cell-list backend rejects zero radius in `ContinuousSpace` even with an explicit width.
 - Build cell geometry once per simulation in `geom_static_data`, from the space and resolved target width only. Store it in `runtime.static_data` and reuse it during preparation. Tile each axis using its effective cell width, and assign the upper non-periodic boundary face to the last cell.
 - Compute conservative coordinate intervals using the search radius and metric, then map the intervals to candidate cell ranges using the prepared geometry. For Euclidean, Cityblock and Chebyshev, the radius per axis suffices in exact arithmetic. Cover every intersected cell; do not assume that only adjacent cells are needed. Visit each periodic candidate cell at most once, even if the radius covers or exceeds the period.
-- Check exact distance and exclude self-ID before `geom_hits` outputs a hit index. A Cell-list hit iterator can perform this check while iterating through cells.
+- In the result iterator returned by `geom_results`, walk cells lazily, check exact distance, and exclude self-ID. Yield the requested result directly without building a hit-index vector.
 - Test for zero radius, degenerate raster axes with only one raster point, and global empty population separately.
 - Check the largest cell ID while building the static geometry. A grid with exactly `2^64` cells is valid even though its total cell count does not fit in `UInt64`; reject a larger grid with a diagnostic to increase `cell_size` without changing the search radius.
 

@@ -156,17 +156,23 @@ end
     @test_logs Vahana._check_dense_index_memory(:nearby, last_id, required_bytes, 0)
     @test_logs Vahana._check_dense_index_memory(:nearby, last_id, 0, 0)
 
-    warning = "Geometric neighborhood 'nearby' may use a significant amount of memory on this node: " *
-              "at least $required_bytes bytes with the current settings, with $free_bytes bytes currently free. " *
-              "To reduce memory use, increase cell_size or set cell_index=:sparse."
+    warning = """
+    Geometric neighborhood 'nearby' may use a significant amount of memory
+    on this node: at least $required_bytes bytes with the current
+    settings, with $free_bytes bytes currently free.
+    To reduce memory use, increase cell_size or set cell_index=:sparse.
+    """
     @test_logs (:warn, warning) Vahana._check_dense_index_memory(
         :nearby, last_id, total_bytes, free_bytes,
     )
 
     too_little_ram = required_bytes - 1
-    message = "Geometric neighborhood 'nearby' cannot fit in RAM on this node with the current settings. " *
-              "It requires at least $required_bytes bytes, but this node reports only $too_little_ram bytes of total RAM. " *
-              "Increase cell_size or set cell_index=:sparse."
+    message = """
+    Geometric neighborhood 'nearby' cannot fit in RAM on this node with the
+    current settings. It requires at least $required_bytes bytes, but this
+    node reports only $too_little_ram bytes of total RAM.
+    Increase cell_size or set cell_index=:sparse.
+    """
     @test_throws ArgumentError(message) Vahana._check_dense_index_memory(
         :nearby, last_id, too_little_ram, 0,
     )

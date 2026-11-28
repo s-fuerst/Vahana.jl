@@ -4,9 +4,13 @@ positions per axis; `cell_counts` counts search cells. Geometry depends on
 the target cell size, not on the search radius.
 """
 struct GridCellGeometry{N}
+    # Inclusive lower coordinate bound on each axis.
     lower::NTuple{N,Int64}
+    # Number of valid integer positions on each axis, including both bounds.
     site_counts::NTuple{N,Int64}
+    # Number of search cells on each axis.
     cell_counts::NTuple{N,Int64}
+    # Largest zero-based linear cell ID, with the first axis varying fastest.
     max_cell_id::UInt64
 end
 
@@ -78,7 +82,9 @@ function _grid_cell_key(
         lo = geometry.lower[axis]
         site_count = geometry.site_counts[axis]
         cell_count = geometry.cell_counts[axis]
-        @mayassert lo <= x <= lo + (site_count - 1) "Grid position is outside the space."
+        @mayassert lo <= x <= lo + (site_count - 1) """
+        Grid position is outside the space.
+        """
         digit = ((x - lo) * cell_count) ÷ site_count
         cell_id = cell_id * UInt64(cell_count) + UInt64(digit)
     end
@@ -91,15 +97,23 @@ widths after dividing each axis into equal cells. `cell_counts` and
 `max_cell_id` use the same linear indexing convention as `GridCellGeometry`.
 """
 struct ContinuousCellGeometry{N}
+    # Lower coordinate bound on each axis.
     lower::NTuple{N,Float64}
+    # Upper coordinate bound on each axis.
     upper::NTuple{N,Float64}
+    # Effective cell width on each axis after subdivision.
     widths::NTuple{N,Float64}
+    # Number of search cells on each axis.
     cell_counts::NTuple{N,Int64}
+    # Whether each axis wraps from the upper bound to the lower bound.
     periodic::NTuple{N,Bool}
+    # Largest zero-based linear cell ID, with the first axis varying fastest.
     max_cell_id::UInt64
 end
 
-function ContinuousCellGeometry(space::ContinuousSpace{N}, cell_size::Float64) where {N}
+function ContinuousCellGeometry(
+    space::ContinuousSpace{N}, cell_size::Float64,
+) where {N}
     if !(isfinite(cell_size) && cell_size > 0)
         throw(ArgumentError("Cell size must be finite and positive."))
     end
@@ -109,10 +123,11 @@ function ContinuousCellGeometry(space::ContinuousSpace{N}, cell_size::Float64) w
     extents = ntuple(Val(N)) do axis
         lo, hi = space.bounds[axis]
         extent = upper[axis] - lower[axis]
-        if !(lower[axis] == lo && upper[axis] == hi && isfinite(extent) && extent > 0)
+        if !(lower[axis] == lo && upper[axis] == hi &&
+             isfinite(extent) && extent > 0)
             throw(ArgumentError(
-                "Continuous bounds on axis $axis must be exactly representable " *
-                "in Float64 and have a finite positive extent.",
+                "Continuous bounds on axis $axis must be exactly " *
+                "representable in Float64 and have a finite positive extent.",
             ))
         end
         extent
@@ -124,7 +139,8 @@ function ContinuousCellGeometry(space::ContinuousSpace{N}, cell_size::Float64) w
         quotient = extents[axis] / cell_size
         if quotient > 2.0^53
             throw(ArgumentError(
-                "Continuous axis $axis would have more than 2^53 cells; increase cell_size.",
+                "Continuous axis $axis would have more than 2^53 cells; " *
+                "increase cell_size.",
             ))
         end
         max(Int64(1), floor(Int64, quotient))
@@ -132,7 +148,8 @@ function ContinuousCellGeometry(space::ContinuousSpace{N}, cell_size::Float64) w
 
     widths = map(/, extents, cell_counts)
     ContinuousCellGeometry(
-        lower, upper, widths, cell_counts, space.periodic, _max_cell_id(cell_counts),
+        lower, upper, widths, cell_counts, space.periodic,
+        _max_cell_id(cell_counts),
     )
 end
 

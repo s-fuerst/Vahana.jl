@@ -1,3 +1,5 @@
+export ReplicatedKDTree
+
 Base.@kwdef struct ReplicatedKDTree <: GeometricBackend
     leafsize::Int = 25
     reorder::Bool = true
@@ -15,8 +17,9 @@ struct ReplicatedKDPrepared{T,B}
     neighbors::B
 end
 
-const ReplicatedKDRuntime =
-    NeighborhoodRuntime{<:GeometricRegistration{<:GeometricNeighborhood,ReplicatedKDTree}}
+const ReplicatedKDRuntime = NeighborhoodRuntime{
+    <:GeometricRegistration{<:GeometricNeighborhood,ReplicatedKDTree},
+}
 
 function geom_validate_backend(
     registration::GeometricRegistration{D,ReplicatedKDTree},
@@ -25,12 +28,14 @@ function geom_validate_backend(
         throw(ArgumentError("ReplicatedKDTree requires a positive leafsize."))
     end
     if !(registration.definition.space.metric isa Euclidean)
-        throw(ArgumentError("ReplicatedKDTree supports only the Euclidean metric."))
+        throw(ArgumentError(
+            "ReplicatedKDTree supports only the Euclidean metric.",
+        ))
     end
     if !isbitstype(registration.project_type)
         throw(ArgumentError(
-            "ReplicatedKDTree requires a bits-type projection for neighborhood " *
-            "$(registration.name).",
+            "ReplicatedKDTree requires a bits-type projection for " *
+            "neighborhood $(registration.name).",
         ))
     end
     nothing
@@ -42,11 +47,16 @@ function geom_prepared_type(
     N = length(registration.definition.space.bounds)
     W = SVector{N,Float64}
     K = NearestNeighbors.KDTree{W,NearestNeighbors.Euclidean,Float64,W}
-    P = any(registration.definition.space.periodic) ?
-        NearestNeighbors.PeriodicTree{W,NearestNeighbors.Euclidean,K,N,Float64} : K
+    P = if any(registration.definition.space.periodic)
+        NearestNeighbors.PeriodicTree{W,NearestNeighbors.Euclidean,K,N,Float64}
+    else
+        K
+    end
     T = registration.project_type
     B = KDBatch{T,P}
-    ReplicatedKDPrepared{T,length(registration.definition.neighbor_types) == 1 ? B : Vector{B}}
+    multiple_batches = length(registration.definition.neighbor_types) != 1
+    Batches = multiple_batches ? Vector{B} : B
+    ReplicatedKDPrepared{T,Batches}
 end
 
 function _kd_collect_batch(sim, registration, agent_type)
@@ -62,7 +72,8 @@ function _kd_collect_batch(sim, registration, agent_type)
         failed = MPI.Allreduce(Int(failure !== nothing), max, mpi.comm)
         if failed != 0 && failure === nothing
             throw(ErrorException(
-                "Could not collect neighbors for $(registration.name) on another rank.",
+                "Could not collect neighbors for $(registration.name) " *
+                "on another rank.",
             ))
         end
     end
@@ -74,10 +85,14 @@ function _kd_collect_batch(sim, registration, agent_type)
     if mpi.active
         count = MPI.Allreduce(Int64(length(ids)), +, mpi.comm)
         if count > typemax(Int32)
-            throw(ArgumentError("Too many neighbors for the MPI join in $(registration.name)."))
+            throw(ArgumentError(
+                "Too many neighbors for the MPI join in $(registration.name).",
+            ))
         end
 
-        positions = join(positions; sim, label=:join_spatial_poss, type=agent_type)
+        positions = join(
+            positions; sim, label=:join_spatial_poss, type=agent_type,
+        )
         ids = join(ids; sim, label=:join_spatial_ids, type=agent_type)
         projections = if sizeof(eltype(projections)) == 0
             similar(projections, length(ids))
@@ -92,8 +107,12 @@ function _kd_collect_batch(sim, registration, agent_type)
     (positions, ids, projections)
 end
 
-function _kd_prepare_batch(::Type{B}, sim, registration, agent_type) where {B<:KDBatch}
-    positions, ids, projections = _inst_phase(sim, :spatial_collect, agent_type) do
+function _kd_prepare_batch(
+    ::Type{B}, sim, registration, agent_type,
+) where {B<:KDBatch}
+    positions, ids, projections = _inst_phase(
+        sim, :spatial_collect, agent_type,
+    ) do
         _kd_collect_batch(sim, registration, agent_type)
     end
     space = registration.definition.space
@@ -121,7 +140,9 @@ function _kd_prepare_batch(::Type{B}, sim, registration, agent_type) where {B<:K
     B(ids, projections, tree)
 end
 
-function geom_prepare!(sim, runtime::NeighborhoodRuntime{R,ReplicatedKDPrepared{T,B}}) where {
+function geom_prepare!(
+    sim, runtime::NeighborhoodRuntime{R,ReplicatedKDPrepared{T,B}},
+) where {
     R<:GeometricRegistration{<:GeometricNeighborhood,ReplicatedKDTree},T,B
 }
     registration = runtime.registration
@@ -130,7 +151,10 @@ function geom_prepare!(sim, runtime::NeighborhoodRuntime{R,ReplicatedKDPrepared{
         _kd_prepare_batch(B, sim, registration, only(types))
     else
         Batch = eltype(B)
-        Batch[_kd_prepare_batch(Batch, sim, registration, agent_type) for agent_type in types]
+        Batch[
+            _kd_prepare_batch(Batch, sim, registration, agent_type)
+            for agent_type in types
+        ]
     end
     ReplicatedKDPrepared{T,B}(neighbors)
 end
@@ -147,13 +171,16 @@ _kd_period(::GridSpace, (lo, hi)) = Float64(Int128(hi) - Int128(lo) + 1)
 _kd_period(::ContinuousSpace, (lo, hi)) = Float64(hi) - Float64(lo)
 
 function _kd_point(space, position)
-    SVector(map(space.bounds, space.periodic, Tuple(position)) do bounds, periodic, x
+    coordinates = map(
+        space.bounds, space.periodic, Tuple(position),
+    ) do bounds, periodic, x
         if periodic
             mod(Float64(x) - Float64(first(bounds)), _kd_period(space, bounds))
         else
             Float64(x)
         end
-    end)
+    end
+    SVector(coordinates)
 end
 
 function _kd_batch_hits(batch::KDBatch, id, point, radius)::Vector{Int}
@@ -169,55 +196,58 @@ function _kd_batch_hits(batch::KDBatch, id, point, radius)::Vector{Int}
     hits
 end
 
-_kd_hits(batch::KDBatch, id, point, radius) = _kd_batch_hits(batch, id, point, radius)
-
-struct KDBatchHits
-    indices::Vector{Vector{Int}}
+struct KDResultIterator{T,B,H,M}
+    # Neighbor batches in traversal order.
+    batches::B
+    # Exact hit indices for each batch.
+    indices::H
+    # Result mode selected by the public query.
+    mode::M
 end
 
-Base.IteratorSize(::Type{KDBatchHits}) = Base.SizeUnknown()
-Base.eltype(::Type{KDBatchHits}) = Tuple{Int,Int}
+KDResultIterator{T}(batches::B, indices::H, mode::M) where {T,B,H,M} =
+    KDResultIterator{T,B,H,M}(batches, indices, mode)
 
-@inline function Base.iterate(hits::KDBatchHits, (batch, offset)=(1, 1))
-    while batch <= length(hits.indices) && offset > length(hits.indices[batch])
+Base.IteratorSize(::Type{<:KDResultIterator}) = Base.SizeUnknown()
+Base.IteratorEltype(::Type{<:KDResultIterator}) = Base.HasEltype()
+Base.eltype(::Type{<:KDResultIterator{T}}) where {T} = T
+
+@inline _kd_result(batch, i, ::Val{:id}) = batch.ids[i]
+@inline _kd_result(batch, i, ::Val{:projection}) = batch.projections[i]
+@inline _kd_result(batch, i, ::Val{:pair}) =
+    (batch.ids[i], batch.projections[i])
+
+@inline function Base.iterate(iter::KDResultIterator, (batch, offset)=(1, 1))
+    while batch <= length(iter.indices) && offset > length(iter.indices[batch])
         batch += 1
         offset = 1
     end
-    if batch <= length(hits.indices)
-        ((batch, hits.indices[batch][offset]), (batch, offset + 1))
+    if batch <= length(iter.indices)
+        i = iter.indices[batch][offset]
+        (_kd_result(iter.batches[batch], i, iter.mode), (batch, offset + 1))
     else
         nothing
     end
 end
 
-function _kd_hits(batches::Vector{<:KDBatch}, id, point, radius)
-    KDBatchHits([_kd_batch_hits(batch, id, point, radius) for batch in batches])
-end
+_kd_batches(batch::KDBatch) = (batch,)
+_kd_batches(batches::Vector{<:KDBatch}) = batches
 
-function geom_hits(runtime::ReplicatedKDRuntime, id, position)
+_kd_result_type(::ReplicatedKDPrepared, ::Val{:id}) = AgentID
+_kd_result_type(::ReplicatedKDPrepared{T}, ::Val{:projection}) where {T} = T
+_kd_result_type(::ReplicatedKDPrepared{T}, ::Val{:pair}) where {T} =
+    Tuple{AgentID,T}
+
+function geom_results(runtime::ReplicatedKDRuntime, id, position, mode)
     definition = runtime.registration.definition
     point = _kd_point(definition.space, position)
-    _kd_hits(runtime.prepared.neighbors, id, point, definition.radius)
+    prepared = runtime.prepared
+    batches = _kd_batches(prepared.neighbors)
+    indices = map(batches) do batch
+        _kd_batch_hits(batch, id, point, definition.radius)
+    end
+    T = _kd_result_type(prepared, mode)
+    KDResultIterator{T}(batches, indices, mode)
 end
-
-@inline _kd_locate(batch::KDBatch, index) = (batch, index)
-@inline _kd_locate(batches::Vector{<:KDBatch}, index) = (batches[index[1]], index[2])
-
-@inline function geom_neighbor_id(runtime::ReplicatedKDRuntime, index)
-    batch, i = _kd_locate(runtime.prepared.neighbors, index)
-    batch.ids[i]
-end
-
-@inline function geom_neighbor_projection(runtime::ReplicatedKDRuntime, index)
-    batch, i = _kd_locate(runtime.prepared.neighbors, index)
-    batch.projections[i]
-end
-
-@inline function geom_neighbor_pair(runtime::ReplicatedKDRuntime, index)
-    batch, i = _kd_locate(runtime.prepared.neighbors, index)
-    (batch.ids[i], batch.projections[i])
-end
-
-geom_projection_type(::NeighborhoodRuntime{R,ReplicatedKDPrepared{T,B}}) where {R,T,B} = T
 
 geom_release!(sim, runtime::ReplicatedKDRuntime) = nothing

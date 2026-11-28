@@ -1,4 +1,4 @@
-export GeometricNeighborhood, ReplicatedKDTree
+export GeometricNeighborhood
 
 struct GeometricNeighborhood{
     S<:GeometricSpace,
@@ -31,10 +31,15 @@ end
 abstract type GeometricBackend end
 
 struct GeometricRegistration{D<:GeometricNeighborhood,B<:GeometricBackend}
+    # Name used to select this neighborhood in queries.
     name::Symbol
+    # Neighborhood definition shared by all backends.
     definition::D
+    # Selected backend and its configuration.
     backend::B
+    # Common coordinate type promoted from the registered position types.
     coordinate_type::DataType
+    # Projection result type, specified explicitly or inferred at registration.
     project_type::DataType
 end
 

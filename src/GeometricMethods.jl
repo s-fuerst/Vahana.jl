@@ -2,45 +2,13 @@ export geom_neighbors, geom_neighbors_iter
 export geom_neighborstates, geom_neighborstates_iter
 export geom_neighborids, geom_neighborids_iter
 
-# Internal backend hooks. `geom_hits(runtime, id, position)` yields exact
-# hit indices. The three accessors read results at those indices without
-# searching again. Neither the search nor the accessors communicate via MPI.
-# `geom_projection_type` must also work when there are no hits.
-function geom_hits end
-function geom_neighbor_id end
-function geom_neighbor_projection end
-function geom_neighbor_pair end
-function geom_projection_type end
+# Return a typed iterator over exact results in the requested mode:
+# Val(:id), Val(:projection), or Val(:pair). The iterator must have the
+# correct element type even when empty. Neither the query nor iteration
+# may communicate via MPI.
+function geom_results end
 
-# Shared query machinery. The backend owns the hit source; this iterator
-# reads only the requested result (ID, projection, or pair) for each hit.
-struct GeomNeighborIterator{T,R,H,F}
-    # Neighborhood runtime holding the prepared data used by the accessor.
-    runtime::R
-    # Backend-provided iterable of exact hit indices, possibly computed lazily.
-    hits::H
-    # Reads the ID, projection, or pair from the runtime for a given hit index.
-    read_hit::F
-end
-
-GeomNeighborIterator{T}(runtime::R, hits::H, read_hit::F) where {T,R,H,F} =
-    GeomNeighborIterator{T,R,H,F}(runtime, hits, read_hit)
-
-Base.IteratorSize(::Type{<:GeomNeighborIterator}) = Base.SizeUnknown()
-Base.IteratorEltype(::Type{<:GeomNeighborIterator}) = Base.HasEltype()
-Base.eltype(::Type{<:GeomNeighborIterator{T}}) where {T} = T
-
-function Base.iterate(iter::GeomNeighborIterator, state...)
-    next = iterate(iter.hits, state...)
-    if next === nothing
-        nothing
-    else
-        index, next_state = next
-        (iter.read_hit(iter.runtime, index), next_state)
-    end
-end
-
-@inline function geom_query_hits(sim, id, name::Symbol)
+@inline function _geom_query_iter(sim, id, name::Symbol, mode)
     runtime = getfield(sim.geom_neighborhoods, name)
 
     @mayassert runtime.prepared !== nothing """
@@ -56,29 +24,17 @@ end
 
     state = agentstate(sim, id, agent_type)
     position = definition.posfunc(state)
-    hits = geom_hits(runtime, id, position)
-
-    (runtime, hits)
+    geom_results(runtime, id, position, mode)
 end
 
-# Public query API
+@inline geom_neighborids_iter(sim, id, name::Symbol) =
+    _geom_query_iter(sim, id, name, Val(:id))
 
-@inline function geom_neighborids_iter(sim, id, name::Symbol)
-    runtime, hits = geom_query_hits(sim, id, name)
-    GeomNeighborIterator{AgentID}(runtime, hits, geom_neighbor_id)
-end
+@inline geom_neighborstates_iter(sim, id, name::Symbol) =
+    _geom_query_iter(sim, id, name, Val(:projection))
 
-@inline function geom_neighborstates_iter(sim, id, name::Symbol)
-    runtime, hits = geom_query_hits(sim, id, name)
-    T = geom_projection_type(runtime)
-    GeomNeighborIterator{T}(runtime, hits, geom_neighbor_projection)
-end
-
-@inline function geom_neighbors_iter(sim, id, name::Symbol)
-    runtime, hits = geom_query_hits(sim, id, name)
-    T = geom_projection_type(runtime)
-    GeomNeighborIterator{Tuple{AgentID,T}}(runtime, hits, geom_neighbor_pair)
-end
+@inline geom_neighbors_iter(sim, id, name::Symbol) =
+    _geom_query_iter(sim, id, name, Val(:pair))
 
 @inline geom_neighborids(sim, id, name::Symbol) =
     collect(geom_neighborids_iter(sim, id, name))

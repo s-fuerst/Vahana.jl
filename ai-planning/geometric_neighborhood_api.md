@@ -337,7 +337,7 @@ This interface is Vahana-internal, not a public plugin API. The model continues 
 1. Define and include a concrete subtype of `GeometricBackend` for the configuration under `src/geom_backends/`. The registration must accept this configuration and call backend validation after common type derivation.
 2. Choose a concrete type for static data, or `Nothing` if the backend needs none. The type hook runs during model building; the value hook runs once per simulation. Neither hook may inspect simulation state or call MPI.
 3. Define a concrete type for prepared data. It holds neighbor data or their views, the spatial index, and optionally MPI resources. `geom_prepared_type` determines this type during model building without collecting data or calling MPI. Even a globally empty neighborhood has a prepared state of this type during transition; `nothing` means "not prepared".
-4. Implement preparation, local hit set, result access, and deallocation according to the table below. Methods dispatch via registration or via the backend type in the concrete `NeighborhoodRuntime` type. The shared search code contains no query `if backend isa …`.
+4. Implement preparation, local result iteration, and deallocation according to the table below. Methods dispatch via registration or via the backend type in the concrete `NeighborhoodRuntime` type. The shared search code contains no query `if backend isa …`.
 
 | Function | Contract |
 |---|---|
@@ -346,10 +346,7 @@ This interface is Vahana-internal, not a public plugin API. The model continues 
 | `geom_static_data(registration)` | Return an `S` derived solely from the registration when `create_simulation` instantiates the runtime. Backends without static data return `nothing`. |
 | `geom_prepared_type(registration)` | Return the concrete type `P` of the prepared snapshot in `NeighborhoodRuntime{R,P,S}`. `P` does not depend on population, rank, or hit count. |
 | `geom_prepare!(sim, runtime)` | Reuse `runtime.static_data` as needed, call the shared local collector, distribute neighbor data backend-dependently, build the index, and return a `P`. The shared lifecycle stores it in `runtime.prepared`. |
-| `geom_hits(runtime, id, position)` | Return an iterable source of **exact hit indices**, e.g., an index vector or a backend iterator. `id` is the ID of the searcher, `position` its search position. Radius, space, and metric come from the registration. No MPI communication, even during iteration. |
-| `geom_neighbor_id(runtime, index)` | Read the `AgentID` for the hit index without retrieving the projection. |
-| `geom_neighbor_projection(runtime, index)` | Read the projection for the hit index in the registered type `T`. |
-| `geom_neighbor_pair(runtime, index)` | Read `(AgentID, Projection)` for **the same** hit index as `Tuple{AgentID,T}`. The backend can load a shared data record once or read two arrays at the same index. No further spatial search occurs. |
+| `geom_results(runtime, id, position, mode)` | Return a typed iterator over exact results: `Val(:id)` yields `AgentID` without loading the projection, `Val(:projection)` yields the registered projection type `T`, and `Val(:pair)` yields `Tuple{AgentID,T}` for the same neighbor. `id` and `position` identify the searcher. Radius, space, and metric come from the registration. Neither constructing nor consuming the iterator may communicate via MPI. |
 | `geom_release!(sim, runtime)` | Free backend resources while `runtime.prepared` is still available. Then the shared lifecycle sets `prepared` to `nothing`; `static_data` is unchanged. |
 
 #### Preparation and MPI
@@ -364,11 +361,11 @@ The shared `apply!` lifecycle calls preparation and deallocation on all involved
 
 The shared code determines the agent type with `type_of(sim, id)`, checks it against `query_types` using `@mayassert`, reads its read-state with `agentstate(sim, id, agent_type)`, and determines position with `posfunc`. The query uses the ID of the currently executing agent. Whether it is called at all is decided by the model transition.
 
-`geom_hits` may **internally** work with a superset, e.g., agents in clipped cells or candidates from periodic search images. Only hits with distance `<= radius` according to the exact space metric pass the backend boundary, excluding the searcher itself and avoiding duplicate output of the same agent. Backends use the shared spatial distance for necessary exact checks. Hit indices are backend-internal keys; the three result accessors must use the same indexing as `geom_hits`. There is no position access through the backend interface.
+`geom_results` may internally inspect a superset of candidates, such as agents in clipped cells or candidates from periodic search images. Its iterator yields only neighbors with distance `<= radius` according to the exact space metric, excluding the searcher and avoiding duplicate output of the same agent. Backends use the shared spatial distance for necessary exact checks. Neither hit indices nor payload layout are part of the backend interface.
 
-`GeomNeighborIterator` lives in shared code. It holds the runtime, hit source, and typed access function. It consumes the hit source and calls **exactly the backend method chosen for the result format** per index. The element type is fixed in the iterator type. The helper `geom_projection_type(runtime)` retrieves the projection type from the concrete types of the runtime, e.g., from the element type of the typed projection storage. It reads no hits and therefore requires no non-empty population. Thus, `collect` also returns a vector of the correct type even without hits. A backend may internally materialize an index vector; `_iter` avoids the public result vector, not necessarily all allocations.
+The shared code passes the result mode once and returns the backend iterator unchanged. The iterator must expose the correct element type even when empty so that `collect` produces a correctly typed vector. A backend may materialize an index vector internally, as the KD-tree adapter does, or filter candidates and yield results on demand, as planned for the Cell List. `_iter` avoids the public result vector, not necessarily all allocations.
 
-Specifically: `geom_neighborstates(sim, id, :food)` collects `geom_neighborstates_iter(sim, id, :food)` with `collect`. The iterator uses `geom_hits(runtime, id, position)` once and calls `geom_neighbor_projection` only per hit index. For `geom_neighborids_iter`, the access is only `geom_neighbor_id`; for `geom_neighbors_iter`, only `geom_neighbor_pair`. All three iterators use the same common iterator type; their element types are `T`, `AgentID`, or `Tuple{AgentID,T}` respectively.
+For example, `geom_neighborstates_iter(sim, id, :food)` requests `Val(:projection)`, and `geom_neighborstates(sim, id, :food)` collects that same iterator. The ID and pair APIs work the same way with their own modes.
 
 #### Acceptance of a Backend
 

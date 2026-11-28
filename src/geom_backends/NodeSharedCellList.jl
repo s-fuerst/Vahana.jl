@@ -18,22 +18,34 @@ function geom_validate_backend(registration::NodeCellRegistration)
     (; space, radius, cell_size) = definition
 
     if !(space isa Union{GridSpace,ContinuousSpace})
-        throw(ArgumentError("NodeSharedCellList requires GridSpace or ContinuousSpace."))
+        throw(ArgumentError(
+            "NodeSharedCellList requires GridSpace or ContinuousSpace.",
+        ))
     end
     if !(isfinite(radius) && radius >= 0)
-        throw(ArgumentError("NodeSharedCellList requires a finite, nonnegative radius."))
+        throw(ArgumentError(
+            "NodeSharedCellList requires a finite, nonnegative radius.",
+        ))
     end
     if space isa ContinuousSpace && radius == 0
-        throw(ArgumentError("NodeSharedCellList requires a positive radius in ContinuousSpace."))
+        throw(ArgumentError(
+            "NodeSharedCellList requires a positive radius in ContinuousSpace.",
+        ))
     end
     if !(isfinite(cell_size) && cell_size > 0)
-        throw(ArgumentError("NodeSharedCellList cell_size must be finite and positive."))
+        throw(ArgumentError(
+            "NodeSharedCellList cell_size must be finite and positive.",
+        ))
     end
     if !(backend.cell_index in (:dense, :sparse, :auto))
-        throw(ArgumentError("NodeSharedCellList cell_index must be :dense, :sparse, or :auto."))
+        throw(ArgumentError(
+            "NodeSharedCellList cell_index must be :dense, :sparse, or :auto.",
+        ))
     end
     if !(isconcretetype(project_type) && isbitstype(project_type))
-        throw(ArgumentError("NodeSharedCellList requires a concrete isbits projection type."))
+        throw(ArgumentError(
+            "NodeSharedCellList requires a concrete isbits projection type.",
+        ))
     end
 
     if backend.cell_index === :dense
@@ -43,7 +55,9 @@ function geom_validate_backend(registration::NodeCellRegistration)
         # Check RAM once per shared-memory node, without a collective.
         if mpi.shmrank == 0
             try
-                _check_dense_index_memory(registration.name, geometry.max_cell_id)
+                _check_dense_index_memory(
+                    registration.name, geometry.max_cell_id,
+                )
             catch exception
                 if mpi.active
                     @error sprint(showerror, exception) rank=mpi.rank
@@ -88,12 +102,10 @@ function geom_static_data(registration::NodeCellRegistration)
     NodeCellStaticData(geometry, layout)
 end
 
-"""
-Resolve the layout when the fixed geometry is enough to decide. A remaining
-`:auto` means that preparation must count live agents of the registered
-neighbor types without applying the neighbor filter. This function does not
-inspect the population or available RAM.
-"""
+# Resolve the layout when the fixed geometry is enough to decide. A remaining
+# `:auto` means that preparation must count live agents of the registered
+# neighbor types without applying the neighbor filter. This function does not
+# inspect the population or available RAM.
 function _node_cell_layout(backend::NodeSharedCellList, max_cell_id::UInt64)
     requested = backend.cell_index
 
@@ -107,7 +119,8 @@ function _node_cell_layout(backend::NodeSharedCellList, max_cell_id::UInt64)
     elseif max_cell_id > max_dense_id
         if requested === :dense
             throw(ArgumentError(
-                "Dense offsets are not addressable; use :sparse or increase cell_size.",
+                "Dense offsets are not addressable; use :sparse or increase " *
+                "cell_size.",
             ))
         end
         :sparse
@@ -133,23 +146,29 @@ function _check_dense_index_memory(
 
     # A zero reading means the amount is unknown.
     if 0 < total_bytes < required_bytes
-        throw(ArgumentError(
-            "Geometric neighborhood '$name' cannot fit in RAM on this node with the current settings. " *
-            "It requires at least $required_bytes bytes, but this node reports only $total_bytes bytes of total RAM. " *
-            "Increase cell_size or set cell_index=:sparse.",
-        ))
+        throw(ArgumentError("""
+        Geometric neighborhood '$name' cannot fit in RAM on this node with the
+        current settings. It requires at least $required_bytes bytes, but this
+        node reports only $total_bytes bytes of total RAM.
+        Increase cell_size or set cell_index=:sparse.
+        """))
     elseif free_bytes > 0 && required_bytes >= cld(free_bytes, 20)
-        @warn "Geometric neighborhood '$name' may use a significant amount of memory on this node: at least $required_bytes bytes with the current settings, with $free_bytes bytes currently free. To reduce memory use, increase cell_size or set cell_index=:sparse."
+        @warn """
+        Geometric neighborhood '$name' may use a significant amount of memory
+        on this node: at least $required_bytes bytes with the current
+        settings, with $free_bytes bytes currently free.
+        To reduce memory use, increase cell_size or set cell_index=:sparse.
+        """
     end
     nothing
 end
 
-"""
-Resolve an adaptive layout using the global live count of the registered
-neighbor types, before applying the neighbor filter. Fixed layouts are
-returned unchanged.
-"""
-function _node_cell_layout(static_data::NodeCellStaticData, live_neighbor_count::Int)
+# Resolve an adaptive layout using the global live count of the registered
+# neighbor types, before applying the neighbor filter. Fixed layouts are
+# returned unchanged.
+function _node_cell_layout(
+    static_data::NodeCellStaticData, live_neighbor_count::Int,
+)
     if static_data.layout === :auto
         # Static initialization has already checked that Dense is addressable.
         cell_count = Int(static_data.geometry.max_cell_id) + 1
@@ -163,6 +182,7 @@ end
 
 function geom_prepared_type(::NodeCellRegistration)
     throw(ArgumentError(
-        "NodeSharedCellList cannot be used in create_model until index construction is implemented.",
+        "NodeSharedCellList cannot be used in create_model until index " *
+        "construction is implemented.",
     ))
 end
