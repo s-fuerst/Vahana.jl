@@ -407,20 +407,6 @@ end
     nothing
 end
 
-# Snapshot live local agents at a stable read-state boundary. `reuseable`
-# contains the dead slots and is kept in sync at finish_write!, so this is O(1)
-# for mortal types. Immortal types have no reusable slots; `nextid` is the
-# canonical count used by num_agents. Call only on the enabled instrumentation
-# path, before the transition loop starts.
-@inline function _inst_live_agent_count(sim, T::DataType)
-    field = simfield(sim, T)
-    if :Immortal in sim.typeinfos.nodes_attr[T][:hints]
-        Int64(field.nextid - 1)
-    else
-        Int64(length(field.read.state) - length(field.read.reuseable))
-    end
-end
-
 # Diagnostic-only per-agent timing. The event is still emitted for a type
 # with no local agents (items == 0, timing fields == 0).
 @inline function _inst_begin_agent_stats(sim, type::DataType)

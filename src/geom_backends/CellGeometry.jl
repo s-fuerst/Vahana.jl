@@ -47,18 +47,18 @@ end
 
 """
 Return the largest zero-based `UInt64` cell ID, with the first axis varying
-fastest. Check each multiply-add before performing it. A grid of exactly
-2^64 cells is valid: its largest ID fits in `UInt64`, even though its count
-does not.
+fastest. At most `2^64 - 1` cells are supported so that the exclusive upper
+bound also fits in `UInt64`.
 """
 function _max_cell_id(cell_counts::NTuple{N,Int64}) where {N}
+    max_supported_id = typemax(UInt64) - UInt64(1)
     max_cell_id = UInt64(0)
     for count in reverse(cell_counts)
         radix = UInt64(count)
         digit = radix - UInt64(1)
-        if max_cell_id > (typemax(UInt64) - digit) ÷ radix
+        if max_cell_id > (max_supported_id - digit) ÷ radix
             throw(ArgumentError(
-                "The grid has more than 2^64 cells; increase cell_size.",
+                "The grid has more than 2^64 - 1 cells; increase cell_size.",
             ))
         end
         max_cell_id = max_cell_id * radix + digit

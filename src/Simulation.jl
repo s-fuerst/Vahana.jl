@@ -818,7 +818,7 @@ function apply!(sim::Simulation,
     # runs. This is O(1) per agent type via the stable read-state reuse list.
     # Do not allocate or inspect agent buffers when instrumentation is off.
     inst_items = instrumentation_enabled() ?
-        Int64[_inst_live_agent_count(sim, T) for T in call] : nothing
+        Int64[_local_live_agent_count(sim, T) for T in call] : nothing
 
     readableET = filter(w -> w in sim.typeinfos.edges_types, read)
     foreach(readableET) do T

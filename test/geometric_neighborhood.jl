@@ -95,7 +95,6 @@ end
     @test static.layout === :dense
     @test static.geometry.cell_counts == (5, 5)
     @test static.cuts == Vahana._node_cell_cuts(UInt64(24), mpi.shmsize)
-    @test_throws ArgumentError Vahana.geom_prepared_type(registration)
 
     explicit = GeometricNeighborhood(space, position, A, A; radius=2, cell_size=4)
     @test (types |> register_geom_neighborhood!(
@@ -187,38 +186,38 @@ end
     static_data = Vahana.NodeCellStaticData(geometry, layout, cuts)
 
     @test layout === :auto
-    @test Vahana._node_cell_layout(static_data, 0) === :sparse
-    @test Vahana._node_cell_layout(static_data, 16_384) === :sparse
-    @test Vahana._node_cell_layout(static_data, 16_385) === :dense
-    @test Vahana._node_cell_layout(static_data, typemax(Int)) === :dense
+    @test Vahana._node_cell_layout_adaptive(static_data, 0) === :sparse
+    @test Vahana._node_cell_layout_adaptive(static_data, 16_384) === :sparse
+    @test Vahana._node_cell_layout_adaptive(static_data, 16_385) === :dense
+    @test Vahana._node_cell_layout_adaptive(static_data, typemax(Int)) === :dense
 
     dense = Vahana.NodeCellStaticData(geometry, :dense, cuts)
     sparse = Vahana.NodeCellStaticData(geometry, :sparse, cuts)
-    @test Vahana._node_cell_layout(dense, 0) === :dense
-    @test Vahana._node_cell_layout(sparse, typemax(Int)) === :sparse
+    @test Vahana._node_cell_layout_adaptive(dense, 0) === :dense
+    @test Vahana._node_cell_layout_adaptive(sparse, typemax(Int)) === :sparse
 end
 
 @testset "NodeSharedCellList cell ownership" begin
     cuts = Vahana._node_cell_cuts(UInt64(9), 3)
-    @test cuts == UInt128[0, 4, 7, 10]
+    @test cuts == UInt64[0, 4, 7, 10]
     @test [Vahana._node_cell_owner(cuts, UInt64(k)) for k in 0:9] ==
         [0, 0, 0, 0, 1, 1, 1, 2, 2, 2]
 
     cuts = Vahana._node_cell_cuts(UInt64(1), 4)
-    @test cuts == UInt128[0, 1, 2, 2, 2]
+    @test cuts == UInt64[0, 1, 2, 2, 2]
     @test Vahana._node_cell_owner(cuts, UInt64(0)) == 0
     @test Vahana._node_cell_owner(cuts, UInt64(1)) == 1
     @test_throws ArgumentError Vahana._node_cell_owner(cuts, UInt64(2))
 
-    max_key = typemax(UInt64)
+    max_key = typemax(UInt64) - UInt64(1)
     midpoint = UInt64(1) << 63
     cuts = Vahana._node_cell_cuts(max_key, 2)
-    @test cuts == UInt128[0, midpoint, UInt128(1) << 64]
+    @test cuts == UInt64[0, midpoint, typemax(UInt64)]
     @test Vahana._node_cell_owner(cuts, midpoint - UInt64(1)) == 0
     @test Vahana._node_cell_owner(cuts, midpoint) == 1
     @test Vahana._node_cell_owner(cuts, max_key) == 1
 
-    @test Vahana._node_cell_cuts(UInt64(0), 1) == UInt128[0, 1]
+    @test Vahana._node_cell_cuts(UInt64(0), 1) == UInt64[0, 1]
     @test_throws ArgumentError Vahana._node_cell_cuts(UInt64(0), 0)
 end
 
@@ -250,6 +249,43 @@ const geom_model = geom_test_types() |>
     ) |>
     create_model("GeomTestModel")
 const geom_empty_model = create_model(geom_test_types(), "GeomTestEmptyModel")
+
+const geom_cell_model = geom_test_types() |>
+    register_geom_neighborhood!(
+        :dense, GeometricNeighborhood(space, position, A, A; project=projection);
+        backend=NodeSharedCellList(cell_index=:dense),
+    ) |>
+    register_geom_neighborhood!(
+        :sparse, GeometricNeighborhood(space, position, A, A; project=_ -> nothing);
+        backend=NodeSharedCellList(cell_index=:sparse),
+    ) |>
+    register_geom_neighborhood!(
+        :auto, GeometricNeighborhood(space, position, A, A; project=_ -> nothing);
+        backend=NodeSharedCellList(),
+    ) |>
+    create_model("GeomTestCellModel")
+
+@testset "Generated NodeSharedCellList runtimes" begin
+    sim = create_simulation(geom_cell_model)
+    other = create_simulation(geom_cell_model)
+
+    V = SVector{2,Float32}
+    R = Vahana.NodeCellRecord{V,NamedTuple{(:x,),Tuple{Float64}}}
+    R0 = Vahana.NodeCellRecord0{V}
+    dense = Vahana.NodeCellDensePrepared{R}
+    sparse = Vahana.NodeCellSparsePrepared{R0}
+    adaptive = Union{Vahana.NodeCellDensePrepared{R0},sparse}
+
+    for (name, P) in ((:dense, dense), (:sparse, sparse), (:auto, adaptive))
+        runtime = getfield(sim.geom_neighborhoods, name)
+        other_runtime = getfield(other.geom_neighborhoods, name)
+        @test isconcretetype(typeof(runtime))
+        @test fieldtype(typeof(runtime), :prepared) === Union{Nothing,P}
+        @test runtime.prepared === nothing
+        @test runtime.static_data.geometry.cell_counts == (10, 10)
+        @test runtime.static_data.cuts !== other_runtime.static_data.cuts
+    end
+end
 
 # Put the literal lookup inside the function so inference sees the field name.
 geom_test_nearby(sim) = sim.geom_neighborhoods.nearby
@@ -489,13 +525,14 @@ end
 
     @testset "ownership boundaries at the largest cell IDs" begin
         mid = UInt64(1) << 63
-        cuts = Vahana._node_cell_cuts(typemax(UInt64), 2)
-        @test cuts == UInt128[0, UInt128(mid), UInt128(1) << 64]
+        max_key = typemax(UInt64) - UInt64(1)
+        cuts = Vahana._node_cell_cuts(max_key, 2)
+        @test cuts == UInt64[0, mid, typemax(UInt64)]
         cells = Dict{UInt64,Vector{R}}()
         cells[UInt64(0)] = [rec(0.0, 1)]
         cells[mid - 1] = [rec(1.0, 2)]
         cells[mid] = [rec(2.0, 3)]
-        cells[typemax(UInt64)] = [rec(3.0, 4)]
+        cells[max_key] = [rec(3.0, 4)]
 
         packed = Vahana._node_cell_pack_local(cuts, [cells])
         @test packed.header_starts == [1, 3, 5]
@@ -504,7 +541,7 @@ end
         @test Set(packed.headers[1:2]) ==
             Set([(UInt64(0), UInt64(1)), (mid - 1, UInt64(1))])
         @test Set(packed.headers[3:4]) ==
-            Set([(mid, UInt64(1)), (typemax(UInt64), UInt64(1))])
+            Set([(mid, UInt64(1)), (max_key, UInt64(1))])
     end
 
     @testset "packed records are copies" begin
@@ -532,4 +569,156 @@ end
     @test_throws OverflowError Vahana._node_cell_recv_layout([limit + 1], 8)
     @test_throws OverflowError Vahana._node_cell_recv_layout([limit, 1], 8)
     @test_throws OverflowError Vahana._node_cell_recv_layout([1, -1], 8)
+end
+
+@testset "NodeSharedCellList owner counts and starts" begin
+    @test Vahana._node_cell_owner_counts(NTuple{2,UInt64}[]) == Dict{UInt64,UInt64}()
+    @test Vahana._node_cell_owner_counts([(UInt64(3), UInt64(2))]) ==
+        Dict(UInt64(3) => UInt64(2))
+    # Repeated keys aggregate to one entry.
+    h = [(UInt64(5), UInt64(1)), (UInt64(2), UInt64(3)), (UInt64(5), UInt64(4))]
+    @test Vahana._node_cell_owner_counts(h) ==
+        Dict(UInt64(5) => UInt64(5), UInt64(2) => UInt64(3))
+
+    @test Vahana._node_cell_owner_starts(Int[]) == [1]
+    @test Vahana._node_cell_owner_starts([0]) == [1, 1]
+    @test Vahana._node_cell_owner_starts([0, 2, 0]) == [1, 1, 3, 3]
+    @test Vahana._node_cell_owner_starts([3, 1, 2]) == [1, 4, 5, 7]
+end
+
+@testset "NodeSharedCellList placement" begin
+    V2 = SVector{2,Float64}
+    R = Vahana.NodeCellRecord0{V2}
+    rec(id) = R(SVector(0.0, 0.0), id)
+    aggregate(headers) = Vahana._node_cell_owner_counts(headers)
+
+    @testset "dense: empty cells keep equal offsets" begin
+        # Four cells, one owner. Cell 1 has two records, cell 3 one.
+        headers = [(UInt64(1), UInt64(2)), (UInt64(3), UInt64(1))]
+        received = [rec(10), rec(11), rec(12)]
+        records = Vector{R}(undef, 3)
+        offsets = [0, 0, 0, 0, 99]   # slot 5 is the caller's sentinel
+        Vahana._node_cell_place!(
+            records, offsets, nothing, headers, received, aggregate(headers),
+            UInt64(0), UInt64(4), 1, 1,
+        )
+        @test records == [rec(10), rec(11), rec(12)]
+        @test offsets == [1, 1, 3, 3, 99]
+    end
+
+    @testset "dense: repeated key from several headers" begin
+        # One cell, two agent types: the cell range fills in header order.
+        headers = [(UInt64(2), UInt64(1)), (UInt64(2), UInt64(2))]
+        received = [rec(1), rec(2), rec(3)]
+        records = Vector{R}(undef, 3)
+        offsets = [0, 0, 0]
+        Vahana._node_cell_place!(
+            records, offsets, nothing, headers, received, aggregate(headers),
+            UInt64(0), UInt64(3), 1, 1,
+        )
+        @test records == [rec(1), rec(2), rec(3)]
+        @test offsets == [1, 1, 1]
+    end
+
+    @testset "dense: multiple owners write disjoint ranges" begin
+        # Four cells, cuts [0, 2, 4]: owner 1 owns cells 0-1, owner 2 cells 2-3.
+        headers1 = [(UInt64(0), UInt64(1))]
+        headers2 = [(UInt64(3), UInt64(2))]
+        records = Vector{R}(undef, 3)
+        offsets = [0, 0, 0, 0]
+        Vahana._node_cell_place!(
+            records, offsets, nothing, headers1, [rec(1)],
+            aggregate(headers1), UInt64(0), UInt64(2), 1, 1,
+        )
+        Vahana._node_cell_place!(
+            records, offsets, nothing, headers2, [rec(2), rec(3)],
+            aggregate(headers2), UInt64(2), UInt64(4), 2, 3,
+        )
+        @test records == [rec(1), rec(2), rec(3)]
+        @test offsets == [1, 2, 2, 2]
+    end
+
+    @testset "sparse: sorted keys, headers out of key order" begin
+        # Keys {1: 2, 3: 1, 5: 1}; headers arrive as 3, 5, 1.
+        headers = [(UInt64(3), UInt64(1)), (UInt64(5), UInt64(1)),
+                   (UInt64(1), UInt64(2))]
+        received = [rec(1), rec(2), rec(3), rec(4)]
+        records = Vector{R}(undef, 4)
+        offsets = [0, 0, 0, 99]   # slot 4 is the caller's sentinel
+        cell_keys = Vector{UInt64}(undef, 3)
+        Vahana._node_cell_place!(
+            records, offsets, cell_keys, headers, received, aggregate(headers),
+            UInt64(0), UInt64(0), 1, 1,
+        )
+        @test cell_keys == [UInt64(1), UInt64(3), UInt64(5)]
+        @test offsets == [1, 3, 4, 99]
+        @test records == [rec(3), rec(4), rec(1), rec(2)]
+    end
+
+    @testset "sparse: cursor survives interleaved headers" begin
+        # Key 2 appears in headers 1 and 3; the third header must land at
+        # position 2, not restart the key range.
+        headers = [(UInt64(2), UInt64(1)), (UInt64(7), UInt64(1)),
+                   (UInt64(2), UInt64(1))]
+        received = [rec(1), rec(2), rec(3)]
+        records = Vector{R}(undef, 3)
+        offsets = [0, 0]
+        cell_keys = Vector{UInt64}(undef, 2)
+        Vahana._node_cell_place!(
+            records, offsets, cell_keys, headers, received, aggregate(headers),
+            UInt64(0), UInt64(0), 1, 1,
+        )
+        @test cell_keys == [UInt64(2), UInt64(7)]
+        @test offsets == [1, 3]
+        @test records == [rec(1), rec(3), rec(2)]
+    end
+
+    @testset "empty owner leaves the arrays untouched" begin
+        records = Vector{R}()
+        dense_offsets = fill(-7, 3)
+        Vahana._node_cell_place!(
+            records, dense_offsets, nothing, NTuple{2,UInt64}[], Vector{R}(),
+            Dict{UInt64,UInt64}(), UInt64(2), UInt64(2), 1, 1,
+        )
+        @test dense_offsets == fill(-7, 3)
+
+        sparse_offsets = fill(-7, 1)
+        Vahana._node_cell_place!(
+            records, sparse_offsets, Vector{UInt64}(), NTuple{2,UInt64}[],
+            Vector{R}(), Dict{UInt64,UInt64}(), UInt64(2), UInt64(2), 1, 3,
+        )
+        @test sparse_offsets == fill(-7, 1)
+    end
+
+    @testset "dense and sparse group records identically" begin
+        # Cells 2 and 5 occupied out of 8; key 2 has two contributions.
+        headers = [(UInt64(2), UInt64(1)), (UInt64(5), UInt64(1)),
+                   (UInt64(2), UInt64(1))]
+        received = [rec(1), rec(2), rec(3)]
+        aggregated = aggregate(headers)
+
+        dense_records = Vector{R}(undef, 3)
+        dense_offsets = Vector{Int}(undef, 8)
+        Vahana._node_cell_place!(
+            dense_records, dense_offsets, nothing, headers, received,
+            aggregated, UInt64(0), UInt64(8), 1, 1,
+        )
+        sparse_records = Vector{R}(undef, 3)
+        sparse_offsets = Vector{Int}(undef, 2)
+        sparse_keys = Vector{UInt64}(undef, 2)
+        Vahana._node_cell_place!(
+            sparse_records, sparse_offsets, sparse_keys, headers, received,
+            aggregated, UInt64(0), UInt64(0), 1, 1,
+        )
+        @test dense_records == sparse_records
+        @test dense_records == [rec(1), rec(3), rec(2)]
+        @test dense_offsets == [1, 1, 1, 3, 3, 3, 4, 4]
+        @test sparse_keys == [UInt64(2), UInt64(5)]
+        @test sparse_offsets == [1, 3]
+        # The per-key ranges agree between the layouts.
+        @test dense_records[dense_offsets[3]:dense_offsets[4] - 1] ==
+              sparse_records[sparse_offsets[1]:sparse_offsets[2] - 1]
+        @test dense_records[dense_offsets[6]:dense_offsets[7] - 1] == [rec(2)]
+        @test sparse_records[sparse_offsets[2]:end] == [rec(2)]
+    end
 end

@@ -13,11 +13,11 @@ Implement contiguous ownership ranges and require equal numbers of ranks per nod
 - Add `src/geom_backends/NodeSharedCellList.jl`, include it in `src/Vahana.jl`, and export the backend alongside `ReplicatedKDTree`. Implement `geom_validate_backend`, `geom_static_type`, and `geom_static_data` through the registration and generated-runtime hooks. Keep the static data type concrete. Define `geom_prepared_type` with the shared index in step 4.
 - At backend registration, validate `cell_index` (`:dense`, `:sparse`, or `:auto`) and the concrete `isbits` projection type. Validate the neighborhood radius independently: it must be finite and non-negative for `GridSpace` and finite and strictly positive for `ContinuousSpace`.
 - The `GeometricNeighborhood` constructor validates and stores an explicit `cell_size` (finite and strictly positive). If omitted, it stores the radius or `1.0` for zero-radius `GridSpace`. When `create_simulation` initializes `runtime.static_data`, pass only `definition.space` and `definition.cell_size` to the geometry constructor. Reuse the resulting geometry during preparation; no radius-dependent cell geometry or fixed neighbor-cell stencil.
-- Implement cell assignment separately for `GridSpace` and `ContinuousSpace`, using the concept's cell-count, effective-width, and boundary rules. Use zero-based `UInt64` cell IDs in Julia array order for both layouts and owner ranges. Check the maximum ID when initializing the static geometry; reject a grid with more than `2^64` cells and tell the user to increase `cell_size`. Enforce the grid bound range `[-2^30, 2^30)` at that point even with assertions disabled. Deriving query candidate ranges is part of step 5, not static geometry.
+- Implement cell assignment separately for `GridSpace` and `ContinuousSpace`, using the concept's cell-count, effective-width, and boundary rules. Use zero-based `UInt64` cell IDs in Julia array order for both layouts and owner ranges. Check the maximum ID when initializing the static geometry; reject a grid with more than `2^64 - 1` cells and tell the user to increase `cell_size`. Enforce the grid bound range `[-2^30, 2^30)` at that point even with assertions disabled. Deriving query candidate ranges is part of step 5, not static geometry.
 - Resolve fixed layout choices from the grid size during static initialization. Implement and test the overflow-safe density decision for the remaining `:auto` case using the global live count of the registered neighbor types, without applying `neighbor_filter`. Keep the thresholds internal and provisional. An unrepresentable dense layout is a valid reason for `:auto` to choose sparse, but an explicit dense request must not silently change layouts.
 - Check RAM only at registration for explicit `cell_index=:dense`, once per shared-memory node. Warn if the dense index alone needs at least 5% of reported free RAM; reject it if it exceeds reported total RAM. This check neither changes the layout nor runs again during allocation.
 
-**Gate:** Registration and geometry tests pass without building an MPI index. Cover inclusive grid bounds, continuous upper faces, periodic seams, cell-count limits, zero and subunit grid radii, and rejection of zero continuous radius even with an explicit width. Check the omitted and explicit size paths independently, including an override at zero grid radius. Check the common cell order, the largest ID for exactly `2^64` cells, and rejection of a larger grid. Exercise the automatic selection arithmetic without allocating huge arrays.
+**Gate:** Registration and geometry tests pass without building an MPI index. Cover inclusive grid bounds, continuous upper faces, periodic seams, cell-count limits, zero and subunit grid radii, and rejection of zero continuous radius even with an explicit width. Check the omitted and explicit size paths independently, including an override at zero grid radius. Check the common cell order, the largest ID for exactly `2^64 - 1` cells, and rejection of a grid with `2^64` cells. Exercise the automatic selection arithmetic without allocating huge arrays.
 
 ## 2. Collect rank-local cell vectors
 
@@ -29,7 +29,7 @@ Implement contiguous ownership ranges and require equal numbers of ranks per nod
 
 ## 3. Route cell contributions
 
-- Under the equal-ranks requirement checked at `mpiinit`, map world rank `w` to local rank `w % mpi.shmsize` without collectives. Choose one deterministic set of contiguous cuts in the common cell order, independent of index layout. Define and test the cut representation without requiring a `UInt64` exclusive upper bound past the final cell, which would overflow for exactly `2^64` cells. Allow ranks with empty ownership ranges.
+- Under the equal-ranks requirement checked at `mpiinit`, map world rank `w` to local rank `w % mpi.shmsize` without collectives. Choose one deterministic set of contiguous cuts in the common cell order, independent of index layout. Represent ownership ranges as half-open intervals with `UInt64` cuts. The last cut is the number of cells and fits in `UInt64` because the grid has at most `2^64 - 1` cells. Allow ranks with empty ownership ranges.
 - Pack contributions into a header buffer of `(cell key, record count)` pairs and a matching record buffer. Pack one bundle per local owner and reuse its send displacement for the corresponding rank on each node. Do not copy the bundle separately for every destination. The record type omits the projection field when the projection has zero size.
 - Exchange peer counts, then use `MPI_Alltoallv_c`. Use `MPI_Count` and `MPI_Aint`; displacements are in datatype extent units. Build receive displacements in sender order and send displacements in packed-bundle order, with checked sizes and conversions. Empty senders and receivers participate in the same collective sequence.
 - Return the received headers and records to each owner. Do not compute shared buffer sizes, index offsets, or placement ranges at this stage.
@@ -43,8 +43,18 @@ Implement contiguous ownership ranges and require equal numbers of ranks per nod
 - Allocate typed shared windows collectively on `mpi.shmcomm`. A single rank can supply the storage, while each owner writes its disjoint record and index ranges. Keep the windows alongside the typed views in the prepared state.
 - Populate the index in cell order: dense stores one offset per cell, including empty cells; sparse stores sorted occupied keys and one offset per key. Both use the same prefix-sum rule, and one designated rank writes the single final offset sentinel. Copy each received cell contribution into its final shared range without sorting the records.
 - Publish the completed snapshot using the tested window synchronization protocol: shared-window access epoch, writer sync, node barrier, reader sync. Do not allow callbacks to read the arrays before publication. Keep any zero-length shortcuts collective; a rank's local emptiness alone must not change the call sequence.
-- Wire `geom_prepare!` and `geom_release!` into the existing `src/Simulation.jl` lifecycle. Verify common neighborhood selection and ordering and the required read permissions before backend collectives. Preparation precedes `prepare_write!`; release follows the callbacks and clears `runtime.prepared`. Explicitly close and free all windows in the same node-local order.
-- Report fatal preparation errors and abort the MPI job on multi-rank runs; propagate the exception in single-process runs. Do not introduce failure-agreement collectives. Keep structural checks for matching collectives and safe buffer sizes active even when model-input assertions are disabled. Do not query or check available or total RAM at this stage, including when `:auto` selects Dense.
+- Wire `geom_prepare!` and `geom_release!` into the existing
+  `src/Simulation.jl` lifecycle. All MPI ranks must select the same
+  neighborhoods in the same order. Vahana does not check this requirement at
+  runtime. Check the required read permissions locally before backend
+  collectives. Preparation precedes `prepare_write!`; release follows the
+  callbacks and clears `runtime.prepared`. Explicitly close and free all
+  windows in the same node-local order.
+- Report fatal preparation errors and abort the MPI job on multi-rank runs;
+  propagate the exception in single-process runs. Do not introduce
+  failure-agreement collectives. Keep structural checks for safe buffer sizes
+  active even when model-input assertions are disabled. Do not query or check
+  available or total RAM at this stage, including when `:auto` selects Dense.
 
 **Gate:** Verify shared buffer sizes, disjoint owner ranges, and the expected offsets and sentinel for both layouts, including repeated cell contributions and empty owners. Exercise real `apply!` calls with one rank and multiple ranks on one physical node. Inspect the published index in test callbacks without calling the query API. Check repeated prepare/release and identity and custom projection snapshots. Use a subprocess for MPI abort tests. Verify that ranks can read other owners' shared ranges and that no rank maintains a private global replica as part of the prepared state.
 
@@ -63,3 +73,16 @@ Implement contiguous ownership ranges and require equal numbers of ranks per nod
 - Measure actual-field workloads with assertions disabled after warm-up. Separate collection/grouping, pack, MPI exchange, shared placement/publication, query, and release. Report shared bytes per node and peak private staging by rank. Compare with `ReplicatedKDTree` across cell densities, query volumes, projection sizes, ranks per node, and skewed owner workloads. Sweep `cell_size` at fixed radius and radius at fixed `cell_size`, recording visited cells and candidate records separately. Use those measurements to tune `:auto` and decide whether block copies or other optimizations are worth adding.
 
 **Done:** The backend passes the reference and MPI tests on physical nodes, the shared snapshot is published and released correctly, and measurements confirm there is no private global replica on every rank. Record single-host and multi-node results separately.
+
+## 7. Reassess the single-rank fast path
+
+- Revisit the direct single-rank builder after the neighborhood queries in
+  step 5 are implemented. The build-only benchmark does not establish a
+  speedup for the full `apply!` lifecycle.
+- Compare the current one-rank MPI path with a prototype that builds the same
+  index directly in Julia arrays, without packing, routing, or shared windows.
+  Measure total `apply!` time and the separate collection, index build, query,
+  and release phases for both layouts across representative snapshot sizes
+  and query volumes. Use identical inputs and verify equivalent query results.
+- Decide whether to add the fast path based on the end-to-end improvement,
+  not the isolated build speedup.

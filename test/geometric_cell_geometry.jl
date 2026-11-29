@@ -34,10 +34,18 @@ using Vahana: GridSpace, GridCellGeometry, _grid_cell_key
     ordered = GridCellGeometry(GridSpace(((0, 3), (0, 2))), 1.0)
     @test (@inferred _grid_cell_key(ordered, SVector(1, 2))) === UInt64(9)
 
+    # These axis lengths multiply to 2^64 - 1.
+    counts = (3, 5, 17, 257, 641, 65_537, 6_700_417)
+    upper = map(n -> n - 1, counts)
+    full_grid = GridCellGeometry(GridSpace(map(n -> (0, n), upper)), 1.0)
+    max_key = typemax(UInt64) - UInt64(1)
+    @test full_grid.max_cell_id === max_key
+    @test _grid_cell_key(full_grid, SVector(upper)) === max_key
+
     last = (Int64(1) << 30) - 1
-    full_grid = GridCellGeometry(GridSpace(((0, last), (0, last), (0, 15))), 1.0)
-    @test full_grid.max_cell_id === typemax(UInt64)
-    @test _grid_cell_key(full_grid, SVector(last, last, Int64(15))) === typemax(UInt64)
+    @test_throws ArgumentError GridCellGeometry(
+        GridSpace(((0, last), (0, last), (0, 15))), 1.0,
+    )
     @test_throws ArgumentError GridCellGeometry(
         GridSpace(((0, last), (0, last), (0, 16))), 1.0,
     )

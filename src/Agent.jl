@@ -349,6 +349,17 @@ function num_agents(sim, ::Type{T}, sum_ranks = true) where T
     end
 end
 
+# Count live local agents at a stable read-state boundary. The reusable
+# slots of mortal types are kept in sync at finish_write!.
+@inline function _local_live_agent_count(sim, T::DataType)
+    field = simfield(sim, T)
+    if :Immortal in sim.typeinfos.nodes_attr[T][:hints]
+        Int64(field.nextid - 1)
+    else
+        Int64(length(field.read.state) - length(field.read.reuseable))
+    end
+end
+
 """
     add_agent_per_process!(sim::Simulation, agent::T) where T
 

@@ -38,7 +38,9 @@ Julia, designed for large-scale simulations of complex social networks
 
 ## Code style
 
-- Document each struct field with a single-line comment directly above its declaration.
+- Keep lines at or below 80 characters in all new or modified code.
+- Document each struct field with a single-line comment directly above its
+  declaration.
 - Ternary expressions (`condition ? a : b`) are allowed.
 - Do not use short-circuiting `&&` or `||` for control flow that logically
   represents an `if` statement and is more clearly read as one (for example,

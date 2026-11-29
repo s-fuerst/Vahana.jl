@@ -23,7 +23,12 @@ The initial backend always stores agent IDs for self-exclusion and ID-returning 
 
 **Performance takes priority over supporting rare corner cases.** Define the supported domain explicitly. Use `@mayassert` for unsupported inputs and stop the simulation if a check fires rather than switching silently to a slower search. With assertions disabled, the preconditions still apply. Compute and validate invariants at registration or preparation where possible. Checks required for memory safety or matching MPI collectives must not depend on `@mayassert`. Empty snapshots and empty local contributions are normal MPI inputs, not exceptional cases to reject.
 
-Implement the existing hooks in `src/geom_backends/NodeSharedCellList.jl`; no new `apply!` argument or backend-specific branch in the public query API is needed. Before enabling E, ensure all ranks agree on selected neighborhoods and process them in the same registration order. The current `unique`-based selection preserves caller order; it does not check cross-rank agreement. Check the query and neighbor read requirements before backend collectives.
+Implement the existing hooks in `src/geom_backends/NodeSharedCellList.jl`.
+No new `apply!` argument or backend-specific branch in the public query API is
+needed. All MPI ranks must select the same neighborhoods in the same order.
+Vahana does not check this requirement at runtime. The `unique`-based selection
+preserves caller order. Check the query and neighbor read requirements locally
+before backend collectives.
 
 ## 2. Build local cell lists
 
@@ -63,7 +68,7 @@ Only the geometry is space-specific. Both implementations produce cell keys and 
 
 ### Dense and sparse cell index layouts
 
-Both layouts use the same zero-based `UInt64` cell ID for grouping, exchange, and lookup. The first axis varies fastest, as in Julia arrays. Static geometry initialization checks the largest ID rather than the total cell count: exactly `2^64` cells are supported, with largest ID `typemax(UInt64)`. Reject larger grids with a diagnostic to increase `cell_size` without changing the search radius.
+Both layouts use the same zero-based `UInt64` cell ID for grouping, exchange, and lookup. The first axis varies fastest, as in Julia arrays. Static geometry initialization checks that the grid has at most `2^64 - 1` cells, with largest ID `typemax(UInt64) - 1`. This leaves room for the exclusive upper bound in `UInt64`. Reject larger grids with a diagnostic to increase `cell_size` without changing the search radius.
 
 | Layout | Published index per node and lookup |
 | --- | --- |
@@ -86,7 +91,7 @@ A globally empty snapshot must yield no hits. It may use a compact representatio
 
 **Initial strategy: route each cell to its owner rank on every node, then assemble the shared index in parallel without sorting agent records.** Use `mpi.comm` for the exchange and `mpi.shmcomm` for construction and publication. The first implementation requires the same number of ranks on every node; verify this explicitly. Derive the mapping from world ranks to local rank numbers from the communicators, not from assumptions about world-rank placement.
 
-1. **Assign cells to local ranks.** Use the same contiguous ranges of `UInt64` cell IDs for dense and sparse. Represent the ranges without requiring a `UInt64` exclusive upper bound beyond the last cell, which is not representable for a grid of `2^64` cells. Sparse storage merely omits empty cells and does not change the assignment. Use the same assignment on every node. For the default partition, order the ranges by local rank so that node-local prefix sums give each rank one contiguous portion of the published payload. This assignment is for building the index; it does not change simulation agent ownership.
+1. **Assign cells to local ranks.** Use the same contiguous ranges of `UInt64` cell IDs for dense and sparse. Represent the ranges as half-open intervals with `UInt64` cuts. The last cut is the number of cells. Sparse storage merely omits empty cells and does not change the assignment. Use the same assignment on every node. For the default partition, order the ranges by local rank so that node-local prefix sums give each rank one contiguous portion of the published payload. This assignment is for building the index; it does not change simulation agent ownership.
 2. **Exchange rank-local contributions.** Bundle each rank's cell contributions by owner and send each bundle to the corresponding local rank on every node via `MPI_Alltoallv_c`. A bundle can reuse the same send-buffer range for each destination node. The receiving rank must know the cell key and length of each incoming contribution; the exact encoding is open. No node-leader gather or per-sender derived MPI receive type is needed. Empty senders still participate. A node with no local neighbors still receives the global contributions for its owners.
 3. **Compute offsets and write in parallel.** Each rank counts records for its owned cells. Node-local counts and prefix sums determine each rank's start in the shared payload and, for sparse, the start of its occupied-key and offset ranges. Allocate the shared windows collectively on the node. A single rank may provide the backing storage, but every owner writes its own disjoint ranges, using the same slot for a record's position, ID, and any stored projection. Compute the cell offsets, then place records directly in the final cell ranges without sorting the payload. For sparse, order the occupied keys within each owner's range. There is one published global replica per node; each rank's receive buffer normally holds only its own portion.
 

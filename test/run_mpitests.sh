@@ -45,6 +45,11 @@ echo "=============="
 mpiexecjl -n 4 julia --project mpi/test_node_cell_list.jl 
 
 echo
+echo "Node Cell Prepared"
+echo "==================="
+mpiexecjl -n 4 julia --project mpi/test_node_cell_prepared.jl 
+
+echo
 echo "HDF5 Snapshot"
 echo "============="
 mpiexecjl -n 4 julia --project hdf5_snapshot.jl 
