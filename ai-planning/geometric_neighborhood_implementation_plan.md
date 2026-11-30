@@ -115,7 +115,9 @@ Work package A requires neither agent types nor position functions or neighborho
 
 ### A3. Metric Contract
 
-Implement exact distance using periodic difference computation for Euclidean, Cityblock/Manhattan, and Chebyshev distances. Weighted metrics are not part of work package A. Only allow metrics where component-wise minimum image is correct.
+Implement exact distance using periodic difference computation for Euclidean,
+Manhattan, and Chebyshev distances. Weighted metrics are not part of work
+package A. Only allow metrics where component-wise minimum image is correct.
 
 Reject unknown or unsupported combinations early with a clear message. Conservative axis-wise search extent for a radius will be implemented later in work package E2 and does not belong to the acceptance criteria of A.
 
@@ -123,11 +125,31 @@ Reject unknown or unsupported combinations early with a clear message. Conservat
 
 - `geom_move(space, pos, move_vector)`: common path parameter to the first limiting nonperiodic boundary contact; no sliding or reflection.
 - `geom_displacement(space, from, to)`: directed difference including minimum image; result type may be wider as needed. For exactly one half-period length, preserve the sign of the original difference; swapping endpoints flips the sign.
-- `geom_distance(space, a, b)`: same metric and periodicity semantics as in the backend. For `Euclidean` and all metrics in `ContinuousSpace`, the return type is `Float64`; `Cityblock` and `Chebyshev` in `GridSpace` return the integer computation type of `geom_displacement`, without additional widening. For `Euclidean`, convert to `Float64` before squaring and use square root of sum of squares; over/underflow of extreme floating-point values is not avoided by a robust norm calculation. Compute the integer Manhattan sum in a loop and check its representability exclusively with `@mayassert` before each addition. With disabled assertions, the sum must not exceed the result type.
+- `geom_distance(space, a, b)`: same metric and periodicity semantics as in the
+  backend. For `Euclidean` and all metrics in `ContinuousSpace`, the return type
+  is `Float64`; `Manhattan` and `Chebyshev` in `GridSpace` return the integer
+  computation type of `geom_displacement`, without additional widening. For
+  `Euclidean`, convert to `Float64` before squaring and use square root of sum
+  of squares; over/underflow of extreme floating-point values is not avoided by
+  a robust norm calculation. Compute the integer Manhattan sum in a loop and
+  check its representability exclusively with `@mayassert` before each addition.
+  With disabled assertions, the sum must not exceed the result type.
 - `geom_wrap(space, pos, clamp_nonperiodic::Bool=false)` as mandatory public API to offer. Normalize periodic axes always. When `clamp_nonperiodic=false`, reject nonperiodic overflows; when `true`, clamp nonperiodic coordinates to the limits. Do not provide a separate function `geom_clamp`. Test wrapping across multiple periods, mixed periodicity, invalid inputs, and both behaviors for nonperiodic overflows.
 - `geom_isvalidposition(space, pos)` as mandatory public API to offer: correct dimension and supported coordinate category are preconditions checked with `@mayassert` (`AssertionError` when assertions are enabled). For well-formed positions, the function returns a `Bool`: `false` for non-finite values or outside the valid position range, otherwise `true`.
 
-**Mandatory Type Rules:** `geom_wrap` and `geom_move` return an `SVector` with the coordinate type of `pos`. The movement vector's type may widen intermediate computations but must not change the target coordinate type. `geom_displacement` uses a common, potentially widened computation type for both positions to ensure overflow safety. `geom_distance` returns `Float64` for `Euclidean` and in `ContinuousSpace`, and the integer computation type of `geom_displacement` for `Cityblock` and `Chebyshev` in `GridSpace`. `geom_isvalidposition` returns a `Bool` for well-formed positions and checks dimension and coordinate category with `@mayassert`. There is no explicit position coordinate type specification on the space. These rules do not require `posfunc`, do not depend on registered neighborhoods, and do not modify the space object. Continue to check valid coordinate categories and representability; the explicitly intended grid rounding in `geom_move` remains unchanged.
+**Mandatory Type Rules:** `geom_wrap` and `geom_move` return an `SVector` with
+the coordinate type of `pos`. The movement vector's type may widen intermediate
+computations but must not change the target coordinate type. `geom_displacement`
+uses a common, potentially widened computation type for both positions to ensure
+overflow safety. `geom_distance` returns `Float64` for `Euclidean` and in
+`ContinuousSpace`, and the integer computation type of `geom_displacement` for
+`Manhattan` and `Chebyshev` in `GridSpace`. `geom_isvalidposition` returns a
+`Bool` for well-formed positions and checks dimension and coordinate category
+with `@mayassert`. There is no explicit position coordinate type specification
+on the space. These rules do not require `posfunc`, do not depend on registered
+neighborhoods, and do not modify the space object. Continue to check valid
+coordinate categories and representability; the explicitly intended grid
+rounding in `geom_move` remains unchanged.
 
 Tests must especially cover different types of input positions and movement vectors, independence of position coordinate type from boundary type, safe differences with narrow coordinates, space- and metric-dependent return types of `geom_distance`, including `@mayassert` overflow checks for integer Manhattan sum, public position validation, and independence from neighborhood registrations.
 
@@ -264,7 +286,12 @@ The [cell-list concept](geometric_neighborhood_cell_list_concept.md) and [detail
 
 - Store the search `radius` and target `cell_size` in `GeometricNeighborhood` so that the cell-list backend and future partitioning can use the same definition. The constructor requires an explicit width to be finite and positive and uses it without reference to the radius. If omitted, use the radius or `1.0` for zero-radius `GridSpace`. The cell-list backend rejects zero radius in `ContinuousSpace` even with an explicit width.
 - Build cell geometry once per simulation in `geom_static_data`, from the space and resolved target width only. Store it in `runtime.static_data` and reuse it during preparation. Tile each axis using its effective cell width, and assign the upper non-periodic boundary face to the last cell.
-- Compute conservative coordinate intervals using the search radius and metric, then map the intervals to candidate cell ranges using the prepared geometry. For Euclidean, Cityblock and Chebyshev, the radius per axis suffices in exact arithmetic. Cover every intersected cell; do not assume that only adjacent cells are needed. Visit each periodic candidate cell at most once, even if the radius covers or exceeds the period.
+- Compute conservative coordinate intervals using the search radius and metric,
+  then map the intervals to candidate cell ranges using the prepared geometry.
+  For Euclidean, Manhattan and Chebyshev, the radius per axis suffices in exact
+  arithmetic. Cover every intersected cell; do not assume that only adjacent
+  cells are needed. Visit each periodic candidate cell at most once, even if the
+  radius covers or exceeds the period.
 - In the result iterator returned by `geom_results`, walk cells lazily, check exact distance, and exclude self-ID. Yield the requested result directly without building a hit-index vector.
 - Test for zero radius, degenerate raster axes with only one raster point, and global empty population separately.
 - Check the largest cell ID while building the static geometry. A grid with exactly `2^64` cells is valid even though its total cell count does not fit in `UInt64`; reject a larger grid with a diagnostic to increase `cell_size` without changing the search radius.
@@ -402,7 +429,8 @@ Shared test models defined at the top level like in `test/core.jl` and `test/spa
 - No self-entry, but different agent IDs with identical positions/projections.
 - Distance exactly at radius, zero radius and greater than period; no duplicate hits from periodic KD-tree query images or later wrapped cells.
 - Non-zero lower bounds and mixed periodic axes.
-- Euclidean, Cityblock/Manhattan and Chebyshev metrics including their search extents against full reference search; weighted metrics to be rejected.
+- Euclidean, Manhattan and Chebyshev metrics including their search extents
+  against full reference search; weighted metrics to be rejected.
 - Non-periodic overflows, `NaN`, infinite values and overflows in the space helper functions per package A.
 - `geom_move` intersection `(7,9) + (1,2) -> (7.5,10)`, start at boundary, outward/inward/parallel, raster rounding and warning limit.
 - Repeated `apply!`, different selected neighborhoods and changes between calls.

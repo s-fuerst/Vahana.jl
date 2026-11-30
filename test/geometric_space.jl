@@ -98,11 +98,13 @@ struct UnsupportedMetric <: GeometricMetric end
 end
 
 @testset "Space metrics" begin
+    @test :Manhattan in names(Vahana)
+
     for Space in (GridSpace, ContinuousSpace)
         @testset "$Space" begin
             @test Space([(0, 10)]).metric isa Euclidean
 
-            for Metric in (Euclidean, Cityblock, Chebyshev)
+            for Metric in (Euclidean, Manhattan, Chebyshev)
                 @test Space([(0, 10)]; metric=Metric()).metric isa Metric
             end
 
@@ -681,7 +683,7 @@ end
 @testset "Geometric distance" begin
     for (Metric, expected) in (
         (Euclidean, 5),
-        (Cityblock, 7),
+        (Manhattan, 7),
         (Chebyshev, 4),
     )
         @testset "$Metric" begin
@@ -717,7 +719,7 @@ end
                 distance = geom_distance(periodic, a, b)
                 if Metric == Euclidean
                     @test distance ≈ sqrt(13.0)
-                elseif Metric == Cityblock
+                elseif Metric == Manhattan
                     @test distance == 5
                 else
                     @test distance == 3
@@ -735,11 +737,11 @@ end
     end
 
     @test _geom_distance(
-        Cityblock(), SVector(typemax(Int64) - 1, Int64(1))
+        Manhattan(), SVector(typemax(Int64) - 1, Int64(1))
     ) === typemax(Int64)
 
     @test_throws AssertionError _geom_distance(
-        Cityblock(), SVector(typemax(Int64), Int64(1))
+        Manhattan(), SVector(typemax(Int64), Int64(1))
     )
 end
 

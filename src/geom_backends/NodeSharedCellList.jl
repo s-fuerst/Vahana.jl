@@ -1,18 +1,75 @@
 export NodeSharedCellList
 
+# Small addressable grids always use dense storage in :auto mode.
+const _DENSE_ALWAYS_CELLS = 65_536
+
 """
     NodeSharedCellList(; cell_index=:auto)
 
-Configure the published cell index: `:dense`, `:sparse`, or `:auto`.
-The neighborhood definition supplies the target cell width and search radius.
+Use a cell list shared by all MPI ranks on the same node. The neighborhood
+definition supplies the target cell width and search radius.
+
+- `:dense` stores one offset per cell, including empty cells.
+- `:sparse` stores sorted keys and offsets for occupied cells only.
+- `:auto` chooses a layout based on the total cell count and, if needed,
+  the global live count of the registered neighbor types before filtering.
+
+Both layouts store neighbor records in cell order and append a final
+sentinel to the offset vector.
 """
 Base.@kwdef struct NodeSharedCellList <: GeometricBackend
+    # Requested layout for the published cell index.
     cell_index::Symbol = :auto
 end
 
 const NodeCellRegistration =
     GeometricRegistration{<:GeometricNeighborhood,NodeSharedCellList}
 
+### Backend validation
+
+"""
+    _check_dense_index_memory(name, max_cell_id, [total_bytes], [free_bytes])
+
+Check the memory required by the dense offset array. Reject it if it
+exceeds reported total RAM, and warn if it needs at least five percent of
+reported free RAM. Call only after checking that the dense cell index is
+addressable.
+"""
+function _check_dense_index_memory(
+    name::Symbol,
+    max_cell_id::UInt64,
+    total_bytes::Integer=Sys.total_memory(),
+    free_bytes::Integer=Sys.free_memory(),
+)
+    # One Int per cell plus the final sentinel.
+    required_bytes = (Int(max_cell_id) + 2) * sizeof(Int)
+
+    # A zero reading means the amount is unknown.
+    if 0 < total_bytes < required_bytes
+        throw(ArgumentError("""
+        Geometric neighborhood '$name' cannot fit in RAM on this node with the
+        current settings. It requires at least $required_bytes bytes, but this
+        node reports only $total_bytes bytes of total RAM.
+        Increase cell_size or set cell_index=:sparse.
+        """))
+    elseif free_bytes > 0 && required_bytes >= cld(free_bytes, 20)
+        @warn """
+        Geometric neighborhood '$name' may use a significant amount of memory
+        on this node: at least $required_bytes bytes with the current
+        settings, with $free_bytes bytes currently free.
+        To reduce memory use, increase cell_size or set cell_index=:sparse.
+        """
+    end
+    nothing
+end
+
+
+"""
+    geom_validate_backend(registration)
+
+Validate the space, radius, cell size, index layout, and projection type.
+For explicit dense storage, also check available RAM for the cell vector.
+"""
 function geom_validate_backend(registration::NodeCellRegistration)
     (; definition, backend, project_type) = registration
     (; space, radius, cell_size) = definition
@@ -70,9 +127,15 @@ function geom_validate_backend(registration::NodeCellRegistration)
     nothing
 end
 
-# Small addressable grids always use dense storage in :auto mode.
-const _DENSE_ALWAYS_CELLS = 65_536
+### NodeCellStaticData related
 
+"""
+    NodeCellStaticData{G}
+
+Store the fixed cell geometry of type `G`, the layout choice (possibly still
+`:auto`), and the cell ownership boundaries (which ranks are responsible for
+which cells).
+"""
 struct NodeCellStaticData{G}
     # Fixed cell geometry derived from the registered space and cell size.
     geometry::G
@@ -82,6 +145,11 @@ struct NodeCellStaticData{G}
     cuts::Vector{UInt64}
 end
 
+"""
+    geom_static_type(registration)
+
+Return the static data type for the registered space and its dimension.
+"""
 function geom_static_type(registration::NodeCellRegistration)
     space = registration.definition.space
     N = length(space.bounds)
@@ -89,6 +157,11 @@ function geom_static_type(registration::NodeCellRegistration)
     NodeCellStaticData{G}
 end
 
+"""
+    _cell_geometry(definition)
+
+Build the cell geometry from the registered space and target cell size.
+"""
 function _cell_geometry(definition::GeometricNeighborhood)
     (; space, cell_size) = definition
     if space isa GridSpace
@@ -98,39 +171,14 @@ function _cell_geometry(definition::GeometricNeighborhood)
     end
 end
 
-function geom_static_data(registration::NodeCellRegistration)
-    geometry = _cell_geometry(registration.definition)
-    layout = _node_cell_layout(registration.backend, geometry.max_cell_id)
-    cuts = _node_cell_cuts(geometry.max_cell_id, mpi.shmsize)
-    NodeCellStaticData(geometry, layout, cuts)
-end
+"""
+    _node_cell_layout(backend, max_cell_id)
 
-function _node_cell_cuts(max_cell_id::UInt64, nowners::Int)
-    if nowners < 1
-        throw(ArgumentError("The number of cell owners must be positive."))
-    end
-
-    ncells = max_cell_id + UInt64(1)
-    width, extra = divrem(ncells, UInt64(nowners))
-    cuts = Vector{UInt64}(undef, nowners + 1)
-    cuts[1] = 0
-    for i in 1:nowners
-        cuts[i + 1] = cuts[i] + width + UInt64(i <= extra)
-    end
-    cuts
-end
-
-function _node_cell_owner(cuts::Vector{UInt64}, key::UInt64)
-    if key >= last(cuts)
-        throw(ArgumentError("Cell key is outside the ownership ranges."))
-    end
-    searchsortedlast(cuts, key) - 1
-end
-
-# Resolve the layout when the fixed geometry is enough to decide. A remaining
-# `:auto` means that preparation must count live agents of the registered
-# neighbor types without applying the neighbor filter. This function does not
-# inspect the population or available RAM.
+Resolve the layout when the fixed geometry is enough to decide. A remaining
+`:auto` means that preparation must count live agents of the registered
+neighbor types without applying the neighbor filter. This function does not
+inspect the population or available RAM.
+"""
 function _node_cell_layout(backend::NodeSharedCellList, max_cell_id::UInt64)
     requested = backend.cell_index
 
@@ -159,66 +207,78 @@ function _node_cell_layout(backend::NodeSharedCellList, max_cell_id::UInt64)
     end
 end
 
-# Call only after checking that the dense cell index is addressable.
-function _check_dense_index_memory(
-    name::Symbol,
-    max_cell_id::UInt64,
-    total_bytes::Integer=Sys.total_memory(),
-    free_bytes::Integer=Sys.free_memory(),
-)
-    # One Int per cell plus the final sentinel.
-    required_bytes = (Int(max_cell_id) + 2) * sizeof(Int)
+"""
+    _node_cell_cuts(max_cell_id, nowners)
 
-    # A zero reading means the amount is unknown.
-    if 0 < total_bytes < required_bytes
-        throw(ArgumentError("""
-        Geometric neighborhood '$name' cannot fit in RAM on this node with the
-        current settings. It requires at least $required_bytes bytes, but this
-        node reports only $total_bytes bytes of total RAM.
-        Increase cell_size or set cell_index=:sparse.
-        """))
-    elseif free_bytes > 0 && required_bytes >= cld(free_bytes, 20)
-        @warn """
-        Geometric neighborhood '$name' may use a significant amount of memory
-        on this node: at least $required_bytes bytes with the current
-        settings, with $free_bytes bytes currently free.
-        To reduce memory use, increase cell_size or set cell_index=:sparse.
-        """
+Partition the zero-based cell IDs into contiguous half-open owner ranges.
+Sizes differ by at most one cell. The last cut is the total cell count.
+"""
+function _node_cell_cuts(max_cell_id::UInt64, nowners::Int)
+    if nowners < 1
+        throw(ArgumentError("The number of cell owners must be positive."))
     end
-    nothing
+
+    ncells = max_cell_id + UInt64(1)
+    width, extra = divrem(ncells, UInt64(nowners))
+    cuts = Vector{UInt64}(undef, nowners + 1)
+    cuts[1] = 0
+    for i in 1:nowners
+        cuts[i + 1] = cuts[i] + width + UInt64(i <= extra)
+    end
+    cuts
 end
 
-# Resolve an adaptive layout using the global live count of the registered
-# neighbor types, before applying the neighbor filter. Fixed layouts are
-# returned unchanged.
-function _node_cell_layout_adaptive(
-    static_data::NodeCellStaticData, live_neighbor_count::Int,
-)
-    if static_data.layout === :auto
-        # Static initialization has already checked that Dense is addressable.
-        cell_count = Int(static_data.geometry.max_cell_id) + 1
 
-        # At most four cells per agent, without multiplying the agent count.
-        cld(cell_count, 4) <= live_neighbor_count ? :dense : :sparse
-    else
-        static_data.layout
-    end
+"""
+    geom_static_data(registration)
+
+Build the fixed cell geometry, resolve the layout where possible, and
+partition the cells among the shared-memory ranks.
+"""
+function geom_static_data(registration::NodeCellRegistration)
+    geometry = _cell_geometry(registration.definition)
+    layout = _node_cell_layout(registration.backend, geometry.max_cell_id)
+    cuts = _node_cell_cuts(geometry.max_cell_id, mpi.shmsize)
+    NodeCellStaticData(geometry, layout, cuts)
 end
 
-# Rank-local record for one surviving neighbor. The position is stored in
-# the promoted registration coordinate type. The zero-byte variant omits
-# the projection field; the query API still returns the registered type.
+### NodeCellRecord
+
+"""
+    NodeCellRecord{V,P}
+
+Store one surviving neighbor's position, agent ID, and projection. The
+position uses the promoted coordinate type of the registration.
+"""
 struct NodeCellRecord{V,P}
+    # Position in the registered coordinate type.
     position::V
+    # ID of the neighbor agent.
     id::AgentID
+    # Stored projection value.
     projection::P
 end
 
+"""
+    NodeCellRecord0{V}
+
+Store one surviving neighbor's position and agent ID. The position uses
+the promoted coordinate type of the registration. A projection to nothing
+is not stored, the 0 in the struct name stand for a zero bytes projection.
+"""
 struct NodeCellRecord0{V}
+    # Position in the registered coordinate type.
     position::V
+    # ID of the neighbor agent.
     id::AgentID
 end
 
+"""
+    _node_cell_record_type(registration)
+
+Return the concrete record type for the registered coordinates and
+projection. Omit the projection field if its type has zero size.
+"""
 function _node_cell_record_type(registration::NodeCellRegistration)
     N = length(registration.definition.space.bounds)
     V = SVector{N,registration.coordinate_type}
@@ -226,24 +286,35 @@ function _node_cell_record_type(registration::NodeCellRegistration)
     sizeof(P) == 0 ? NodeCellRecord0{V} : NodeCellRecord{V,P}
 end
 
-# Build a record for the registered projection type. The zero-byte variant
-# omits the projection field and value.
+"""
+    _node_cell_record(NodeCellRecord{V,P}, position, id, value)
+
+Build a record for the registered projection type, storing the position,
+agent ID, and projection value.
+"""
 @inline _node_cell_record(
     ::Type{NodeCellRecord{V,P}}, position, id, value) where {V,P} =
     NodeCellRecord{V,P}(position, id, value)
 
+"""
+    _node_cell_record(NodeCellRecord0{V}, position, id, value)
+
+Build a record for a zero-byte projection. This variant omits the
+projection field and value.
+"""
 @inline _node_cell_record(
     ::Type{NodeCellRecord0{V}}, position, id, ::Any) where {V} =
     NodeCellRecord0{V}(position, id)
+
+### Collect local
 
 """
     _node_cell_collect_local(sim, registration, geometry, agent_type)
 
 Collect rank-local cell vectors for one local neighbor type. Returns a
-dictionary of cell ID to the records of the surviving neighbors in
+dictionary of cell ID to the records of the filtered neighbors in
 original state order. Vectors are allocated only for occupied cells. The
-collector does not perform collectives and knows nothing about the
-published index.
+collector does not perform collectives.
 """
 function _node_cell_collect_local(
     sim, registration, geometry, ::Type{T},
@@ -287,6 +358,14 @@ function _node_cell_collect_local(
     cells
 end
 
+### NodeCellPacked (local collected data is stored in a contiguous block)
+
+"""
+    NodeCellPacked{R}
+
+Hold rank-local headers and records in contiguous blocks grouped by owner.
+Separate start vectors locate each owner's block in each buffer.
+"""
 struct NodeCellPacked{R}
     # Cell key and record count for each contribution, grouped by owner.
     headers::Vector{NTuple{2,UInt64}}
@@ -298,6 +377,22 @@ struct NodeCellPacked{R}
     record_starts::Vector{Int}
 end
 
+"""
+    _node_cell_owner(cuts, key)
+
+Return the zero-based owner rank for `key`. 
+"""
+@inline function _node_cell_owner(cuts::Vector{UInt64}, key::UInt64)
+    searchsortedlast(cuts, key) - 1
+end
+
+"""
+    _node_cell_pack_local(cuts, cells_by_type)
+
+Pack rank-local headers and records into contiguous blocks by owner.
+Contributions from different agent types remain separate even if they
+share a cell. No MPI communication is performed.
+"""
 function _node_cell_pack_local(
     cuts::Vector{UInt64},
     cells_by_type::AbstractVector{Dict{UInt64,Vector{R}}},
@@ -335,7 +430,8 @@ function _node_cell_pack_local(
     packed_records = Vector{R}(undef, last(record_starts) - 1)
 
     # Keep headers and record blocks in the same order so the receiver can
-    # locate each block by advancing through the records using the header counts.
+    # locate each block by advancing through the records using the header
+    # counts.
     for owner in 1:nowners
         h = header_starts[owner]
         i = record_starts[owner]
@@ -351,6 +447,14 @@ function _node_cell_pack_local(
     NodeCellPacked(headers, packed_records, header_starts, record_starts)
 end
 
+### MPI Transfer between nodes
+
+"""
+    _node_cell_recv_layout(counts, element_bytes)
+
+Return zero-based receive displacements in element units and the total
+element count. Reject negative counts and unrepresentable buffer sizes.
+"""
 function _node_cell_recv_layout(counts, element_bytes::Int)
     Aint = MPI.API.MPI_Aint
     limit = min(typemax(Int), typemax(Aint)) ÷ element_bytes
@@ -358,7 +462,9 @@ function _node_cell_recv_layout(counts, element_bytes::Int)
     total = 0
     for (sender, count) in enumerate(counts)
         if count < 0 || count > limit - total
-            throw(OverflowError("Cell exchange receive buffer size is not representable."))
+            throw(OverflowError(
+                "Cell exchange receive buffer size is not representable.",
+            ))
         end
         # Displacements count elements, not bytes.
         displs[sender] = Aint(total)
@@ -367,6 +473,13 @@ function _node_cell_recv_layout(counts, element_bytes::Int)
     (displs, total)
 end
 
+"""
+    _node_cell_exchange_buffer(send, send_counts, send_displs,
+                               recv_counts, comm)
+
+Collectively exchange one typed buffer with `MPI_Alltoallv_c`. Return the
+received elements in sender order.
+"""
 function _node_cell_exchange_buffer(
     send::Vector{T}, send_counts, send_displs, recv_counts, comm,
 ) where {T}
@@ -380,6 +493,13 @@ function _node_cell_exchange_buffer(
     recv
 end
 
+"""
+    _node_cell_exchange(packed, comm, shmsize)
+
+Exchange counts, headers, and records across `comm`. Reuse each packed
+owner block for the corresponding rank on every node. Return this rank's
+received headers and records.
+"""
 function _node_cell_exchange(packed::NodeCellPacked, comm, shmsize::Int)
     Count = MPI.API.MPI_Count
     Aint = MPI.API.MPI_Aint
@@ -400,18 +520,29 @@ function _node_cell_exchange(packed::NodeCellPacked, comm, shmsize::Int)
         record_displs[peer] = Aint(r - 1)
     end
 
-    recv_counts = reshape(MPI.Alltoall(MPI.UBuffer(vec(send_counts), 2), comm), 2, nranks)
+    recv_counts = reshape(
+        MPI.Alltoall(MPI.UBuffer(vec(send_counts), 2), comm), 2, nranks,
+    )
 
     # The raw MPI API needs contiguous count arrays, not strided row views.
     headers = _node_cell_exchange_buffer(
-        packed.headers, send_counts[1, :], header_displs, recv_counts[1, :], comm,
+        packed.headers, send_counts[1, :], header_displs, recv_counts[1, :],
+        comm,
     )
     records = _node_cell_exchange_buffer(
-        packed.records, send_counts[2, :], record_displs, recv_counts[2, :], comm,
+        packed.records, send_counts[2, :], record_displs, recv_counts[2, :],
+        comm,
     )
     (; headers, records)
 end
 
+### Shared-memory (incl. movement to)
+
+"""
+    NodeCellSharedBuffer{T}
+
+Pair an MPI shared-memory window with this rank's typed view of its storage.
+"""
 struct NodeCellSharedBuffer{T}
     # MPI window owning the shared storage.
     window::MPI.Win
@@ -419,36 +550,60 @@ struct NodeCellSharedBuffer{T}
     values::Vector{T}
 end
 
-struct NodeCellDensePrepared{R}
-    # Neighbor records in cell order.
-    records::NodeCellSharedBuffer{R}
-    # One offset per cell, followed by a final sentinel.
-    offsets::NodeCellSharedBuffer{Int}
-end
+"""
+    _node_cell_check_window_size(T, n)
 
-struct NodeCellSparsePrepared{R}
-    # Neighbor records in cell order.
-    records::NodeCellSharedBuffer{R}
-    # Sorted keys of occupied cells.
-    keys::NodeCellSharedBuffer{UInt64}
-    # One offset per key, followed by a final sentinel.
-    offsets::NodeCellSharedBuffer{Int}
-end
+Check that the element size and the byte size of a shared window for `n`
+elements of type `T` fit Julia's and MPI's limits.
+"""
+function _node_cell_check_window_size(::Type{T}, n::Int) where {T}
+    element_bytes = sizeof(T)
+    byte_limit = min(typemax(Int), typemax(MPI.API.MPI_Aint))
 
-function geom_prepared_type(registration::NodeCellRegistration)
-    R = _node_cell_record_type(registration)
-
-    if registration.backend.cell_index === :dense
-        NodeCellDensePrepared{R}
-    elseif registration.backend.cell_index === :sparse
-        NodeCellSparsePrepared{R}
-    else
-        Union{NodeCellDensePrepared{R},NodeCellSparsePrepared{R}}
+    # MPI.jl passes the element size as a Cint displacement unit.
+    if element_bytes > typemax(Cint) || n < 0 || n > byte_limit ÷ element_bytes
+        throw(OverflowError(
+            "Shared cell-list window size is not representable.",
+        ))
     end
+    nothing
 end
 
-# Fill one owner's slices of the shared arrays.
-# The caller writes the final sentinel.
+"""
+    _node_cell_shared_buffer(T, n, comm)
+
+Collectively allocate a shared buffer for `n` elements of type `T`. The
+node leader supplies the storage; all ranks obtain a typed view and open
+a window access epoch.
+"""
+function _node_cell_shared_buffer(::Type{T}, n::Int, comm) where {T}
+    local_n = mpi.shmrank == 0 ? n : 0
+    window, _ = MPI.Win_allocate_shared(Ptr{T}, local_n, comm)
+    values = shared_array(T, window, 0)
+    MPI.API.MPI_Win_lock_all(0, window)
+    NodeCellSharedBuffer(window, values)
+end
+
+"""
+    _node_cell_free_buffer(buffer)
+
+Close the access epoch and collectively free the shared MPI window.
+"""
+function _node_cell_free_buffer(buffer::NodeCellSharedBuffer)
+    MPI.API.MPI_Win_unlock_all(buffer.window)
+    MPI.free(buffer.window)
+    nothing
+end
+
+
+"""
+    _node_cell_place!(records, offsets, cell_keys, recv_headers,
+                      recv_records, cell_counts, lo, hi, record_start,
+                      index_start)
+
+Fill one owner's slices of the shared arrays. A `nothing` value for
+`cell_keys` selects dense placement. The caller writes the final sentinel.
+"""
 function _node_cell_place!(
     records, offsets, cell_keys, recv_headers, recv_records, cell_counts,
     lo::UInt64, hi::UInt64, record_start::Int, index_start::Int,
@@ -497,6 +652,60 @@ function _node_cell_place!(
     nothing
 end
 
+
+### Prepare & Release
+
+"""
+    NodeCellDensePrepared{R}
+
+Hold the prepared shared snapshot with one offset per cell, including empty
+cells, followed by a final sentinel.
+"""
+struct NodeCellDensePrepared{R}
+    # Neighbor records in cell order.
+    records::NodeCellSharedBuffer{R}
+    # One offset per cell, followed by a final sentinel.
+    offsets::NodeCellSharedBuffer{Int}
+end
+
+"""
+    NodeCellSparsePrepared{R}
+
+Hold the prepared shared snapshot with sorted keys for occupied cells only,
+one offset per key, and a final sentinel.
+"""
+struct NodeCellSparsePrepared{R}
+    # Neighbor records in cell order.
+    records::NodeCellSharedBuffer{R}
+    # Sorted keys of occupied cells.
+    keys::NodeCellSharedBuffer{UInt64}
+    # One offset per key, followed by a final sentinel.
+    offsets::NodeCellSharedBuffer{Int}
+end
+
+"""
+    geom_prepared_type(registration)
+
+Return the prepared snapshot type for the configured layout, or the union
+of the dense and sparse types for `:auto`.
+"""
+function geom_prepared_type(registration::NodeCellRegistration)
+    R = _node_cell_record_type(registration)
+
+    if registration.backend.cell_index === :dense
+        NodeCellDensePrepared{R}
+    elseif registration.backend.cell_index === :sparse
+        NodeCellSparsePrepared{R}
+    else
+        Union{NodeCellDensePrepared{R},NodeCellSparsePrepared{R}}
+    end
+end
+
+"""
+    _node_cell_owner_counts(headers)
+
+Sum the received record counts per cell key for one owner.
+"""
 function _node_cell_owner_counts(headers)
     counts = Dict{UInt64,UInt64}()
     for (key, count) in headers
@@ -505,6 +714,12 @@ function _node_cell_owner_counts(headers)
     counts
 end
 
+"""
+    _node_cell_owner_starts(owner_sizes)
+
+Compute one-based starts from the owner sizes. The final sentinel is one
+past the end of the combined range.
+"""
 function _node_cell_owner_starts(owner_sizes)
     starts = Vector{Int}(undef, length(owner_sizes) + 1)
     starts[1] = 1
@@ -514,27 +729,12 @@ function _node_cell_owner_starts(owner_sizes)
     starts
 end
 
-function _node_cell_check_window_size(::Type{T}, n::Int) where {T}
-    element_bytes = sizeof(T)
-    byte_limit = min(typemax(Int), typemax(MPI.API.MPI_Aint))
+"""
+    _node_cell_build_prepared(packed, static_data, layout)
 
-    # MPI.jl passes the element size as a Cint displacement unit.
-    if element_bytes > typemax(Cint) || n < 0 || n > byte_limit ÷ element_bytes
-        throw(OverflowError(
-            "Shared cell-list window size is not representable.",
-        ))
-    end
-    nothing
-end
-
-function _node_cell_shared_buffer(::Type{T}, n::Int, comm) where {T}
-    local_n = mpi.shmrank == 0 ? n : 0
-    window, _ = MPI.Win_allocate_shared(Ptr{T}, local_n, comm)
-    values = shared_array(T, window, 0)
-    MPI.API.MPI_Win_lock_all(0, window)
-    NodeCellSharedBuffer(window, values)
-end
-
+Collectively exchange owner contributions, allocate and fill the shared
+index, and synchronize the windows before returning the prepared snapshot.
+"""
 function _node_cell_build_prepared(
     packed::NodeCellPacked{R}, static_data, layout::Symbol,
 ) where {R}
@@ -619,6 +819,12 @@ end
 
 const NodeCellRuntime = NeighborhoodRuntime{<:NodeCellRegistration}
 
+"""
+    _node_cell_live_count(sim, types)
+
+Count live agents of the given types across ranks, without applying the
+neighbor filter. Saturate the count at `typemax(Int)`.
+"""
 function _node_cell_live_count(sim, types)
     limit = typemax(Int)
     local_count = 0
@@ -637,6 +843,35 @@ function _node_cell_live_count(sim, types)
     live
 end
 
+"""
+    _node_cell_layout_adaptive(static_data, live_neighbor_count)
+
+Resolve an adaptive layout using the global live count of the registered
+neighbor types, before applying the neighbor filter. Fixed layouts are
+returned unchanged.
+"""
+function _node_cell_layout_adaptive(
+    static_data::NodeCellStaticData, live_neighbor_count::Int,
+)
+    if static_data.layout === :auto
+        # Static initialization has already checked that Dense is addressable.
+        cell_count = Int(static_data.geometry.max_cell_id) + 1
+
+        # At most four cells per agent, without multiplying the agent count.
+        cld(cell_count, 4) <= live_neighbor_count ? :dense : :sparse
+    else
+        static_data.layout
+    end
+end
+
+
+"""
+    geom_prepare!(sim, runtime)
+
+Check read access, resolve the layout, and rebuild the shared snapshot from
+the current neighbor states. All ranks must prepare the same neighborhoods
+in the same order.
+"""
 function geom_prepare!(sim, runtime::NodeCellRuntime)
     registration = runtime.registration
     definition = registration.definition
@@ -681,12 +916,13 @@ function geom_prepare!(sim, runtime::NodeCellRuntime)
     end
 end
 
-function _node_cell_free_buffer(buffer::NodeCellSharedBuffer)
-    MPI.API.MPI_Win_unlock_all(buffer.window)
-    MPI.free(buffer.window)
-    nothing
-end
 
+"""
+    geom_release!(sim, runtime)
+
+Collectively release the prepared snapshot's windows in the same order
+on all ranks of the node.
+"""
 function geom_release!(sim, runtime::NodeCellRuntime)
     prepared = runtime.prepared
     _node_cell_free_buffer(prepared.records)
@@ -695,4 +931,87 @@ function geom_release!(sim, runtime::NodeCellRuntime)
         _node_cell_free_buffer(prepared.keys)
     end
     nothing
+end
+
+### Grid stencil
+
+"""
+    _grid_axis_gap(k, sites, cells)
+
+Return a lower bound, in lattice steps, on the distance along one axis
+between buckets separated by offset `k`. The bound is zero for the same
+bucket and one for immediate neighbors. For larger offsets, add the
+combined width of the intervening buckets, rounded down to account for
+buckets that contain different numbers of sites.
+"""
+@inline function _grid_axis_gap(k, sites, cells)
+    k == 0 ? Int64(0) : 1 + ((abs(k) - 1) * sites) ÷ cells
+end
+
+"""
+    _grid_stencil_ranges(geometry, space, radius)
+
+Return a tuple of integer offset ranges, one per axis, that contains
+all candidate buckets relative to the querying agent's bucket. A
+movement of at most `steps` lattice steps can cross at most
+`cld(steps * cells, sites)` bucket boundaries, regardless of the starting
+site within the bucket.
+
+On a periodic axis, keep at most one shortest offset per target bucket.
+If the axis has an even number of buckets, keep the positive half-turn
+when it is reachable. For example, four buckets with full coverage use
+`-1:2` rather than `-2:2`, because `-2` and `2` wrap to the same bucket.
+"""
+function _grid_stencil_ranges(
+    geometry::GridCellGeometry{N}, space, radius,
+) where {N}
+    ntuple(Val(N)) do axis
+        sites = geometry.site_counts[axis]
+        cells = geometry.cell_counts[axis]
+
+        # Convert the largest possible lattice displacement to buckets.
+        steps = floor(Int64, min(radius, sites - 1))
+        reach = cld(steps * cells, sites)
+
+        if space.periodic[axis]
+            lo = -min(reach, (cells - 1) ÷ 2)
+            hi = min(reach, cells ÷ 2)
+            lo:hi
+        else
+            reach = min(reach, cells - 1)
+            -reach:reach
+        end
+    end
+end
+
+"""
+    _grid_stencil_offsets(geometry, space, radius)
+
+Return a lazy iterator over candidate bucket offsets relative to the
+querying agent's bucket. Apply `space.metric` to the lower bounds from
+[`_grid_axis_gap`](@ref) and compare the resulting distance with the
+original radius. Do not round the radius down for this comparison: a
+fractional Euclidean radius can include diagonals.
+
+The zero offset is included so the query can find other agents at the
+same site. The stencil does not guarantee that any record in a candidate
+bucket is within the radius; the query must check the actual distance.
+"""
+function _grid_stencil_offsets(
+    geometry::GridCellGeometry{N}, space, radius,
+) where {N}
+    ranges = _grid_stencil_ranges(geometry, space, radius)
+    offsets = Iterators.product(ranges...)
+
+    Iterators.filter(offsets) do offset
+        gaps = ntuple(Val(N)) do axis
+            _grid_axis_gap(
+                offset[axis],
+                geometry.site_counts[axis],
+                geometry.cell_counts[axis],
+            )
+        end
+
+        _geom_distance(space.metric, SVector{N,Int64}(gaps)) <= radius
+    end
 end

@@ -205,7 +205,7 @@ add_raster!(ppsim, :raster, param(ppsim, :raster_size), init_cell);
 function move!(sim, id, newpos, Species)
     move_to!(sim, :raster, id, newpos, nothing, Position{Species}())
     move_to!(sim, :raster, id, newpos, View{Species}(), View{Species}();
-             distance = 1, metric = :manhatten)
+             distance = 1, metric = :manhattan)
 end;
 
 # The add_animals function is a generic initializer for both predators and

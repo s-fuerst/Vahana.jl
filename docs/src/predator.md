@@ -219,7 +219,7 @@ cell itself.
 function move!(sim, id, newpos, Species)
     move_to!(sim, :raster, id, newpos, nothing, Position{Species}())
     move_to!(sim, :raster, id, newpos, View{Species}(), View{Species}();
-             distance = 1, metric = :manhatten)
+             distance = 1, metric = :manhattan)
 end;
 nothing #hide
 ````

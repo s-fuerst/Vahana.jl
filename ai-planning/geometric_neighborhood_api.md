@@ -140,7 +140,12 @@ Raster coordinates must not be silently rounded. Actual values and the length of
 
 ### Metric
 
-The metric belongs to the space and is stored concretely typed. The default is `Euclidean()`; additionally, `Cityblock()` (Manhattan) and `Chebyshev()` are supported. Weighted metrics do not belong to the first implementation.
+The metric belongs to the space and is stored concretely typed. The default is
+`Euclidean()`; `Manhattan()` and `Chebyshev()` are also supported. Weighted
+metrics do not belong to the first implementation.
+
+In the separate raster API (`Raster.jl`), `:manhattan` is canonical. The
+previously published spelling `:manhatten` remains a legacy alias.
 
 Only metrics are supported for which **component-wise minimum-image wrapping is correct**: On each periodic axis, the difference is reduced to a shortest periodic path. Metrics with axis coupling that do not yield the shortest total distance are excluded.
 
@@ -435,7 +440,10 @@ Space type (`GridSpace` or `ContinuousSpace`) and scalar coordinate type (`Int32
 - `geom_wrap(space, pos, clamp_nonperiodic=false)` returns an `SVector` with the coordinate type of `pos`.
 - `geom_move(space, pos, move_vector)` returns an `SVector` with the coordinate type of the input position `pos`. The type of `move_vector` may widen intermediate calculations but does not change the target coordinate type. For `GridSpace`, the rounding described below applies.
 - `geom_displacement(space, from, to)` uses a common calculation type for both positions, which is widened as needed for overflow-safe differences.
-- `geom_distance(space, a, b)` relies on safe difference arithmetic. For `Euclidean` and all metrics in `ContinuousSpace`, the function returns `Float64`. In `GridSpace`, `Cityblock` and `Chebyshev` return the integer calculation type of `geom_displacement`; no additional widening occurs.
+- `geom_distance(space, a, b)` relies on safe difference arithmetic. For
+  `Euclidean` and all metrics in `ContinuousSpace`, the function returns
+  `Float64`. In `GridSpace`, `Manhattan` and `Chebyshev` return the integer
+  calculation type of `geom_displacement`; no additional widening occurs.
 - `geom_isvalidposition` returns a `Bool` for well-formed positions; dimension and coordinate category are preconditions checked with `@mayassert`.
 
 All inputs must match the coordinate category of the space; these type rules specifically prevent silent rounding of grid positions outside the explicitly provided rounding in `geom_move`. Results must be representable in the target coordinate type; space boundaries need not be. Intermediate calculations may proceed independently of this. The rules are independent of previously registered neighborhoods and do not modify the space object.

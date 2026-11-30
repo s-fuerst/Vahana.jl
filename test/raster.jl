@@ -31,6 +31,15 @@ raster_model = ModelTypes() |>
     register_edgetype!(OnPosition) |>
     create_model("Raster_Test")
 
+@testset "Manhattan stencil spelling" begin
+    legacy = Vahana.stencil(:manhatten, 2, 1)
+    @test Vahana.stencil(:manhattan, 2, 1) === legacy
+    @test haskey(Vahana.stencil_cache, (:manhattan, 2, 1))
+    @test !haskey(Vahana.stencil_cache, (:manhatten, 2, 1))
+    @test Vahana.stencil(:manhatten, 2, 1.5) == legacy
+    @test Vahana.stencil(:manhattan, 2, 1.5) == legacy
+end
+
 @testset "Raster" begin
     # calculate the sum of all ids
     function diffuse(a, id, sim)
@@ -238,7 +247,7 @@ raster_model = ModelTypes() |>
     @test mapreduce(sim, a -> a.active, +, Grid3D) == 3*3*3-8
     finish_simulation!(sim)
 
-    ### manhatten
+    ### Manhattan
     sim = create_simulation(raster_model, nothing, nothing)
 
     add_raster!(sim,
@@ -251,7 +260,7 @@ raster_model = ModelTypes() |>
                               :grid,
                               (_,_) -> GridE();
                               distance = 1.5,
-                              metric = :manhatten)
+                              metric = :manhattan)
     
     finish_init!(sim)
 
@@ -387,7 +396,7 @@ end
     move_to!(sim, :raster, p1, (4,4), OnPosition(), nothing;
              distance = 2)
     move_to!(sim, :raster, p2, (4,4), OnPosition(), nothing;
-             distance = 2, metric = :manhatten)
+             distance = 2, metric = :manhattan)
     move_to!(sim, :raster, p3, (4,4), OnPosition(), nothing;
              distance = 2.5, metric = :euclidean)
 

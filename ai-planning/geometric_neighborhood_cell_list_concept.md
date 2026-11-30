@@ -17,7 +17,18 @@ For each selected neighborhood, the runtime sequence is:
 
 ### Backend configuration and priorities
 
-Select `NodeSharedCellList` at registration; `ReplicatedKDTree` remains the default backend. The neighborhood definition owns both the search `radius` and the target `cell_size` in coordinate units. An explicit cell size must be finite and strictly positive. An explicit `cell_size` is used as supplied and can be smaller than, equal to, or larger than the radius. The radius provides a default only when `cell_size` is omitted: use a positive radius as the target width, or `1.0` for a zero-radius `GridSpace` neighborhood. `GridSpace` also allows positive subunit radii. Reject a zero radius in `ContinuousSpace` at registration, even with an explicit `cell_size`. The `cell_index` keyword selects the **published index**: `:dense`, `:sparse`, or `:auto` (default). Registration validates the options and requires a concrete `isbits` projection type. Initial metric support is limited to Euclidean, Cityblock, and Chebyshev.
+Select `NodeSharedCellList` at registration; `ReplicatedKDTree` remains the
+default backend. The neighborhood definition owns both the search `radius` and
+the target `cell_size` in coordinate units. An explicit cell size must be finite
+and strictly positive. An explicit `cell_size` is used as supplied and can be
+smaller than, equal to, or larger than the radius. The radius provides a default
+only when `cell_size` is omitted: use a positive radius as the target width, or
+`1.0` for a zero-radius `GridSpace` neighborhood. `GridSpace` also allows
+positive subunit radii. Reject a zero radius in `ContinuousSpace` at
+registration, even with an explicit `cell_size`. The `cell_index` keyword
+selects the **published index**: `:dense`, `:sparse`, or `:auto` (default).
+Registration validates the options and requires a concrete `isbits` projection
+type. Initial metric support is limited to Euclidean, Manhattan, and Chebyshev.
 
 The initial backend always stores agent IDs for self-exclusion and ID-returning queries. An `ignore_ids` mode is a possible later optimization, not part of this work package.
 

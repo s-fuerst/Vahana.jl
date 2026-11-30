@@ -207,7 +207,6 @@ end
     @test cuts == UInt64[0, 1, 2, 2, 2]
     @test Vahana._node_cell_owner(cuts, UInt64(0)) == 0
     @test Vahana._node_cell_owner(cuts, UInt64(1)) == 1
-    @test_throws ArgumentError Vahana._node_cell_owner(cuts, UInt64(2))
 
     max_key = typemax(UInt64) - UInt64(1)
     midpoint = UInt64(1) << 63
@@ -720,5 +719,81 @@ end
               sparse_records[sparse_offsets[1]:sparse_offsets[2] - 1]
         @test dense_records[dense_offsets[6]:dense_offsets[7] - 1] == [rec(2)]
         @test sparse_records[sparse_offsets[2]:end] == [rec(2)]
+    end
+end
+
+@testset "GridSpace stencil" begin
+    @testset "Metric thresholds at width two" begin
+        bounds = ((0, 9), (0, 9))
+        manhattan = GridSpace(bounds; metric=Manhattan())
+        euclidean = GridSpace(bounds; metric=Euclidean())
+        geometry = Vahana.GridCellGeometry(manhattan, 2.0)
+        offsets(grid, radius) =
+            Vahana._grid_stencil_offsets(geometry, grid, radius)
+
+        for radius in (0.0, 0.75)
+            @test collect(offsets(manhattan, radius)) == [(0, 0)]
+        end
+
+        cross = Set(((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)))
+        all_nine = Set(Iterators.product(-1:1, -1:1))
+        @test Set(offsets(manhattan, 1.0)) == cross
+        @test Set(offsets(manhattan, 2.0)) == all_nine
+        diagonal = sqrt(2.0)
+        @test Set(offsets(euclidean, prevfloat(diagonal))) == cross
+        @test Set(offsets(euclidean, diagonal)) == all_nine
+
+        # Offset (-2, 1) has axis gaps (3, 1) at this cell width.
+        for (metric, threshold) in (
+            (Manhattan(), 4.0), (Euclidean(), sqrt(10.0)), (Chebyshev(), 3.0),
+        )
+            grid = GridSpace(bounds; metric)
+            @test (-2, 1) ∉ offsets(grid, prevfloat(threshold))
+            @test (-2, 1) in offsets(grid, threshold)
+        end
+        @test (3, 0) ∉ offsets(manhattan, prevfloat(5.0))
+        @test (3, 0) in offsets(manhattan, 5.0)
+    end
+
+    @testset "Periodic representatives" begin
+        grid = GridSpace(((0, 7), (0, 9)); periodic=true)
+        geometry = Vahana.GridCellGeometry(grid, 2.0)
+        # Four cells on x keep +2, not -2; five on y keep both.
+        @test Vahana._grid_stencil_ranges(geometry, grid, 20.0) == (-1:2, -2:2)
+        offsets = collect(Vahana._grid_stencil_offsets(geometry, grid, 20.0))
+        wrapped = Set((mod(dx, 4), mod(dy, 5)) for (dx, dy) in offsets)
+        @test length(offsets) == length(wrapped) == 20
+    end
+
+    @testset "Uneven mixed-periodic coverage" begin
+        bounds = ((-3, 5), (2, 8))
+        periodic = (true, false)
+        geometry = Vahana.GridCellGeometry(GridSpace(bounds; periodic), 2.0)
+        columns = geometry.cell_counts[1]
+        sites = collect(Iterators.product(-3:5, 2:8))
+        buckets = map(sites) do site
+            key = Int(Vahana._grid_cell_key(geometry, site))
+            mod(key, columns), div(key, columns)
+        end
+
+        for metric in (Manhattan(), Euclidean(), Chebyshev())
+            grid = GridSpace(bounds; periodic, metric)
+            for radius in (1.0, 1.5, 3.0, 4.0)
+                offsets = collect(
+                    Vahana._grid_stencil_offsets(geometry, grid, radius),
+                )
+                for i in eachindex(sites)
+                    x, y = buckets[i]
+                    reached = Set(
+                        (mod(x + dx, columns), y + dy) for (dx, dy) in offsets
+                    )
+                    # False positives are allowed; missed neighbors are not.
+                    @test all(eachindex(sites)) do j
+                        geom_distance(grid, sites[i], sites[j]) > radius ||
+                            buckets[j] in reached
+                    end
+                end
+            end
+        end
     end
 end

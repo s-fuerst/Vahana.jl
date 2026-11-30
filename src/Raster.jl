@@ -80,7 +80,7 @@ function broadcastids(sim, raster, idmapping::Dict)
 end
 
 function _stencil_core(metric, n::Int64, distance, d::Int64)
-    @assert metric in [ :chebyshev, :euclidean, :manhatten ]
+    @assert metric in (:chebyshev, :euclidean, :manhattan)
 
     stencil = Iterators.product([ (-d):d for _ in 1:n ]...) |> collect
     stencil = reshape(stencil, length(stencil))
@@ -89,7 +89,7 @@ function _stencil_core(metric, n::Int64, distance, d::Int64)
 
     if metric == :euclidean
         filter!(s -> LinearAlgebra.norm(s) <= distance, stencil) 
-    elseif metric == :manhatten
+    elseif metric == :manhattan
         filter!(s -> mapreduce(abs, +, s) <= distance, stencil)
     end
     map(CartesianIndex, stencil)
@@ -99,12 +99,14 @@ end
 const stencil_cache = Dict{Tuple{Symbol, Int64, Int64}, Array{CartesianIndex}}()
 
 function stencil(metric, n::Int64, distance::Int64)
+    metric = metric === :manhatten ? :manhattan : metric
     get!(stencil_cache, (metric, n, distance)) do
         _stencil_core(metric, n, distance, distance)
     end
 end
 
 function stencil(metric, n::Int64, distance::Float64)
+    metric = metric === :manhatten ? :manhattan : metric
     d = distance |> floor |> Int
     _stencil_core(metric, n, distance, d)
 end
@@ -121,14 +123,15 @@ Tuple{CartesianIndex, CartesianIndex}. The first CartesianIndex is the
 position of the source node, and the second CartesianIndex the
 position of the target node.
 
-Valid metrics are :chebyshev, :euclidean and :manhatten.
+Valid metrics are `:chebyshev`, `:euclidean` and `:manhattan`.
+The legacy spelling `:manhatten` is also accepted.
 
 The keyword periodic determines whether all dimensions are cyclic
 (e.g., in the two-dimensional case, the raster is a torus).
 
 The default values of the optional keyword arguments are 1 for
-`distance`, :chebyshev for `metric` and true for `periodic`. which is
-equivalent to a Moore neighborhood. The :manhatten metric can be
+`distance`, `:chebyshev` for `metric` and `true` for `periodic`. This is
+equivalent to a Moore neighborhood. The `:manhattan` metric can be
 used to connect cells in the von Neumann neighborhood.
 
 The agent types of agents created by the `agent_constructor` must be
@@ -425,8 +428,9 @@ node.
 Using the keyword arguments, it is possible to add additional edges to
 the surroundings of the cell at position `pos` in the same raster,
 i.e. to all cells at distance `distance` under metric `metric`, where
-valid metrics are `:chebyshev`, `:euclidean` and `:manhatten`. And the
-keyword `periodic` determines whether all dimensions are cyclic.
+valid metrics are `:chebyshev`, `:euclidean` and `:manhattan`.
+The legacy spelling `:manhatten` is also accepted.
+The keyword `periodic` determines whether all dimensions are cyclic.
 
 When the `only_surrounding` keyword is set to true, only edges to the
 surroundings cells of `pos` will be created, not to the cell at

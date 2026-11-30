@@ -1,4 +1,4 @@
-export Euclidean, Cityblock, Chebyshev
+export Euclidean, Manhattan, Chebyshev
 export GeometricSpace, GridSpace, ContinuousSpace
 export geom_isvalidposition, geom_wrap, geom_move, geom_displacement, geom_distance
 
@@ -7,7 +7,7 @@ using StaticArrays: SVector
 abstract type GeometricMetric end
 
 struct Euclidean <: GeometricMetric end
-struct Cityblock <: GeometricMetric end
+struct Manhattan <: GeometricMetric end
 struct Chebyshev <: GeometricMetric end
 
 const SupportedGridCoordinate = Union{Int8,Int16,Int32,Int64}
@@ -394,11 +394,11 @@ function _geom_distance(::Euclidean, delta)
     sqrt(sum(abs2, Float64.(delta)))
 end
 
-function _geom_distance(::Cityblock, delta)
+function _geom_distance(::Manhattan, delta)
     sum(abs, delta)
 end
 
-function _geom_distance(::Cityblock, delta::SVector{N,T}) where {N,T<:Integer}
+function _geom_distance(::Manhattan, delta::SVector{N,T}) where {N,T<:Integer}
     distance = zero(T)
 
     for component in delta
@@ -463,9 +463,9 @@ function _validate_geom_space(bounds, metric, grid::Bool)
         ))
     end
 
-    if !(metric isa Union{Euclidean,Cityblock,Chebyshev})
+    if !(metric isa Union{Euclidean,Manhattan,Chebyshev})
         throw(ArgumentError(
-            "Supported metrics are Euclidean, Cityblock and Chebyshev."
+            "Supported metrics are Euclidean, Manhattan and Chebyshev."
         ))
     end
 
