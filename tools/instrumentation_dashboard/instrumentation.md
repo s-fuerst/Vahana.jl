@@ -25,3 +25,17 @@ See [README.md](README.md) for usage and [CONCEPT.md](CONCEPT.md) for the exact
 measurement semantics and limitations. In particular, `apply_total` includes
 synchronization, recorded communication bytes are not necessarily physical
 network traffic, and agent counts refer to live agents at transition entry.
+
+### NodeSharedCellList
+
+The phase selector offers seven `cell_*` build phases individually.
+When `prepare_spatial` is selected, its duration already includes those
+phases; selecting both does not add their durations or GC time twice.
+
+`cell_exchange` combines the logical sent and received bytes of counts,
+headers, and records in one event per rank. `cell_layout_select` and
+`cell_index_plan` report the payload of their respective size exchanges.
+Byte counters include self and same-node destinations, not measured
+network traffic. Window operations and synchronization are timed within
+`cell_shared_alloc`, `cell_publish`, and `finish_spatial`; there are no
+separate window-operation or publication-barrier events.

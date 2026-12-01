@@ -83,6 +83,15 @@ end
     EL_join_spatial_ids
     EL_transition_stats   # nur diagnostic
 
+    # --- NodeSharedCellList (append to preserve existing IDs) ---
+    EL_cell_layout_select
+    EL_cell_collect_pack
+    EL_cell_exchange
+    EL_cell_index_plan
+    EL_cell_shared_alloc
+    EL_cell_index_fill
+    EL_cell_publish
+
     # --- Test-only (test/instrumentation_smoke.jl) ---
     # EL_bench
     # EL_probe
@@ -170,6 +179,13 @@ const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
     :join_spatial_edges                 => EL_join_spatial_edges,
     :join_spatial_ids                   => EL_join_spatial_ids,
     :transition_stats                   => EL_transition_stats,
+    :cell_layout_select                 => EL_cell_layout_select,
+    :cell_collect_pack                  => EL_cell_collect_pack,
+    :cell_exchange                      => EL_cell_exchange,
+    :cell_index_plan                    => EL_cell_index_plan,
+    :cell_shared_alloc                  => EL_cell_shared_alloc,
+    :cell_index_fill                    => EL_cell_index_fill,
+    :cell_publish                       => EL_cell_publish,
 )
 
 # Per-agent timing accumulator used only when diagnostic instrumentation is
@@ -578,7 +594,7 @@ end
 # Version of the /instrumentation metadata schema (enum-name attributes and
 # format_version). Bump when the /instrumentation layout or the
 # enum-to-integer mapping changes.
-const INST_FORMAT_VERSION = 5
+const INST_FORMAT_VERSION = 6
 
 """Enum member names without their declaration prefix (`EL_`, `EC_`, `EK_`),
 in declaration order"""

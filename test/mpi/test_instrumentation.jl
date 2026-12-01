@@ -431,6 +431,76 @@ end
 # Init-phase hooks (distribute!/sendagents!/sendedges!)
 # ---------------------------------------------------------------------------
 
+@testset "NodeSharedCellList aggregate build events" begin
+    spatial = GeometricNeighborhood(
+        GridSpace([(0, 100_000)]), a -> (a.x,), A2, A1,
+    )
+    types = register_agenttype!(ModelTypes(), A1)
+    register_agenttype!(types, A2)
+    register_edgetype!(types, E1)
+    for layout in (:dense, :sparse, :auto)
+        register_geom_neighborhood!(types, layout, spatial;
+            backend=NodeSharedCellList(cell_index=layout))
+    end
+    model = create_model(types, "Instr CellList")
+    sim = create_simulation(model)
+    add_agent!(sim, A1(2))
+    add_agent!(sim, A2(2))
+    finish_init!(sim; distribute=false)
+    enable_instrumentation(true, false)
+    for layout in (:dense, :sparse, :auto)
+        nr = sim.num_transitions
+        apply!(sim, A2, [A1, A2], []; neighborhoods=layout) do _, id, sim
+            @test !isempty(geom_neighborids(sim, id, layout))
+            nothing
+        end
+        events = filter(e -> e.transition_nr == nr &&
+                             e.context == Vahana.EC_apply,
+                        sim.instrumentation.events)
+        labels = (Vahana.EL_cell_collect_pack, Vahana.EL_cell_exchange,
+                  Vahana.EL_cell_index_plan, Vahana.EL_cell_shared_alloc,
+                  Vahana.EL_cell_index_fill, Vahana.EL_cell_publish)
+        parent = only(filter(e -> e.label == Vahana.EL_prepare_spatial, events))
+        for label in labels
+            child = only(filter(e -> e.label == label, events))
+            @test child.kind == Vahana.EK_phase
+            @test parent.start_ns <= child.start_ns
+            @test child.start_ns + child.dur_ns <=
+                  parent.start_ns + parent.dur_ns
+        end
+        choice = filter(e -> e.label == Vahana.EL_cell_layout_select, events)
+        if layout === :auto
+            choice_event = only(choice)
+            @test choice_event.send_bytes == (mpi.active ? sizeof(Int) : 0)
+            @test choice_event.recv_bytes == mpi.size * choice_event.send_bytes
+        else
+            @test isempty(choice)
+        end
+        exchange = only(filter(e -> e.label == Vahana.EL_cell_exchange, events))
+        count_bytes = 2 * mpi.size * sizeof(MPI.API.MPI_Count)
+        registration = getproperty(sim.geom_neighborhoods, layout).registration
+        record_bytes = sizeof(Vahana._node_cell_record_type(registration))
+        header_bytes = sizeof(NTuple{2,UInt64})
+        tiles = mpi.size ÷ mpi.shmsize
+        @test exchange.send_bytes ==
+              count_bytes + tiles * (header_bytes + record_bytes)
+        @test MPI.Allreduce(exchange.send_bytes, +, mpi.comm) ==
+              MPI.Allreduce(exchange.recv_bytes, +, mpi.comm)
+        plan = only(filter(e -> e.label == Vahana.EL_cell_index_plan, events))
+        @test plan.send_bytes in (sizeof(Int), 2 * sizeof(Int))
+        @test plan.recv_bytes == mpi.shmsize * plan.send_bytes
+        @test isempty(sim.instrumentation.stack)
+    end
+    enable_instrumentation(false)
+    n_events = length(sim.instrumentation.events)
+    apply!(sim, A2, [A1, A2], []; neighborhoods=:dense) do _, id, sim
+        @test !isempty(geom_neighborids(sim, id, :dense))
+        nothing
+    end
+    @test length(sim.instrumentation.events) == n_events
+    finish_simulation!(sim)
+end
+
 @testset "instrumentation init phase" begin
     model2 = ModelTypes() |>
         register_agenttype!(A1) |>

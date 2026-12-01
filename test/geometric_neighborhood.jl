@@ -91,6 +91,11 @@ end
     registration = last(types.geom_neighborhoods)
     static = @inferred Vahana.geom_static_data(registration)
     @test typeof(static) === Vahana.geom_static_type(registration)
+    expected = Set(
+        (dx, dy) for dx in -2:2 for dy in -2:2
+        if abs(dx) < 2 || abs(dy) < 2
+    )
+    @test Set(static.stencil) == expected
     @test registration.backend.cell_index === :auto
     @test static.layout === :dense
     @test static.geometry.cell_counts == (5, 5)
@@ -111,7 +116,10 @@ end
     register_geom_neighborhood!(types, :grid, grid; backend=NodeSharedCellList(cell_index=:dense))
     registration = last(types.geom_neighborhoods)
     @test registration.project_type === Nothing
-    @test Vahana.geom_static_data(registration).geometry.cell_counts == (5, 5)
+    static = @inferred Vahana.geom_static_data(registration)
+    @test typeof(static) === Vahana.geom_static_type(registration)
+    @test static.geometry.cell_counts == (5, 5)
+    @test static.stencil == [(0, 0)]
 
     for radius in (0.0, -1.0, Inf, NaN)
         invalid = GeometricNeighborhood(space, position, A, A; radius, cell_size=1.0)
@@ -183,7 +191,9 @@ end
     geometry = Vahana.GridCellGeometry(space, 1.0)
     layout = Vahana._node_cell_layout(NodeSharedCellList(), geometry.max_cell_id)
     cuts = Vahana._node_cell_cuts(geometry.max_cell_id, mpi.shmsize)
-    static_data = Vahana.NodeCellStaticData(geometry, layout, cuts)
+    static_data = Vahana.NodeCellStaticData(
+        geometry, layout, cuts, NTuple{1,Int64}[],
+    )
 
     @test layout === :auto
     @test Vahana._node_cell_layout_adaptive(static_data, 0) === :sparse
@@ -191,8 +201,12 @@ end
     @test Vahana._node_cell_layout_adaptive(static_data, 16_385) === :dense
     @test Vahana._node_cell_layout_adaptive(static_data, typemax(Int)) === :dense
 
-    dense = Vahana.NodeCellStaticData(geometry, :dense, cuts)
-    sparse = Vahana.NodeCellStaticData(geometry, :sparse, cuts)
+    dense = Vahana.NodeCellStaticData(
+        geometry, :dense, cuts, NTuple{1,Int64}[],
+    )
+    sparse = Vahana.NodeCellStaticData(
+        geometry, :sparse, cuts, NTuple{1,Int64}[],
+    )
     @test Vahana._node_cell_layout_adaptive(dense, 0) === :dense
     @test Vahana._node_cell_layout_adaptive(sparse, typemax(Int)) === :sparse
 end
@@ -732,7 +746,7 @@ end
             Vahana._grid_stencil_offsets(geometry, grid, radius)
 
         for radius in (0.0, 0.75)
-            @test collect(offsets(manhattan, radius)) == [(0, 0)]
+            @test offsets(manhattan, radius) == [(0, 0)]
         end
 
         cross = Set(((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)))
@@ -760,7 +774,7 @@ end
         geometry = Vahana.GridCellGeometry(grid, 2.0)
         # Four cells on x keep +2, not -2; five on y keep both.
         @test Vahana._grid_stencil_ranges(geometry, grid, 20.0) == (-1:2, -2:2)
-        offsets = collect(Vahana._grid_stencil_offsets(geometry, grid, 20.0))
+        offsets = Vahana._grid_stencil_offsets(geometry, grid, 20.0)
         wrapped = Set((mod(dx, 4), mod(dy, 5)) for (dx, dy) in offsets)
         @test length(offsets) == length(wrapped) == 20
     end
@@ -779,9 +793,7 @@ end
         for metric in (Manhattan(), Euclidean(), Chebyshev())
             grid = GridSpace(bounds; periodic, metric)
             for radius in (1.0, 1.5, 3.0, 4.0)
-                offsets = collect(
-                    Vahana._grid_stencil_offsets(geometry, grid, radius),
-                )
+                offsets = Vahana._grid_stencil_offsets(geometry, grid, radius)
                 for i in eachindex(sites)
                     x, y = buckets[i]
                     reached = Set(
@@ -797,3 +809,267 @@ end
         end
     end
 end
+
+@testset "ContinuousSpace stencil" begin
+    @testset "Metric pruning" begin
+        bounds = ((0.0, 6.0), (0.0, 6.0))
+        for (metric, radius, keep_corner) in (
+            (Manhattan(), 1.5, false),
+            (Euclidean(), 1.25, false),
+            (Chebyshev(), 1.25, true),
+        )
+            space = ContinuousSpace(bounds; metric)
+            geometry = Vahana.ContinuousCellGeometry(space, 1.0)
+            offsets = Vahana._continuous_stencil_offsets(
+                geometry, space, radius,
+            )
+
+            @test (0, 0) in offsets
+            @test (1, 1) in offsets
+            @test (2, 0) in offsets
+            @test (0, 2) in offsets
+            @test ((2, 2) in offsets) == keep_corner
+        end
+    end
+
+    @testset "Rounded cell boundary" begin
+        x = SVector(0.5555555555555555)
+        y = SVector(0.7777777777777776)
+        radius = y[1] - x[1]
+
+        for metric in (Manhattan(), Chebyshev(), Euclidean())
+            space = ContinuousSpace(((-1.0, 1.0),); metric)
+            geometry = Vahana.ContinuousCellGeometry(space, 0.22)
+            @test geometry.cell_counts == (9,)
+            @test radius < geometry.widths[1]
+            @test Vahana._continuous_cell_key(geometry, x) == 6
+            @test Vahana._continuous_cell_key(geometry, y) == 8
+            @test geom_distance(space, x, y) <= radius
+
+            offsets = Vahana._continuous_stencil_offsets(
+                geometry, space, radius,
+            )
+            @test (2,) in offsets
+            @test (-2,) in offsets
+        end
+    end
+
+    @testset "Euclidean underflow" begin
+        space = ContinuousSpace(((0.0, 1e-199),))
+        geometry = Vahana.ContinuousCellGeometry(space, 1e-200)
+        x = SVector(0.0)
+        y = SVector(8e-200)
+        radius = 1e-250
+
+        @test geom_distance(space, x, y) == 0.0
+        key = Int64(Vahana._continuous_cell_key(geometry, y))
+        @test key > 1
+
+        offsets = Vahana._continuous_stencil_offsets(
+            geometry, space, radius,
+        )
+        @test (key,) in offsets
+    end
+
+    @testset "Periodic seam and full coverage" begin
+        space = ContinuousSpace(((0.0, 1.0),); periodic=true)
+        geometry = Vahana.ContinuousCellGeometry(space, 0.25)
+        x = SVector(0.99)
+        y = SVector(0.01)
+        radius = 0.03
+
+        @test geom_distance(space, x, y) <= radius
+        @test Vahana._continuous_cell_key(geometry, x) == 3
+        @test Vahana._continuous_cell_key(geometry, y) == 0
+
+        offsets = Vahana._continuous_stencil_offsets(
+            geometry, space, radius,
+        )
+        @test (1,) in offsets
+
+        full = Vahana._continuous_stencil_offsets(geometry, space, 1.0)
+        @test full == [(-1,), (0,), (1,), (2,)]
+    end
+end
+
+cell_query_test_position(a) = SVector{2,Float64}(position(a))
+
+const cell_query_test_definition = GeometricNeighborhood(
+    ContinuousSpace(((0, 10), (0, 10)); periodic=(true, false)),
+    cell_query_test_position, A, [A, B]; radius=2.0, cell_size=0.5,
+    project=projection,
+)
+
+const cell_query_test_model = let
+    types = geom_test_types() |> register_agenttype!(B)
+    for layout in (:dense, :sparse, :auto)
+        register_geom_neighborhood!(
+            types, layout, cell_query_test_definition;
+            backend=NodeSharedCellList(cell_index=layout),
+        )
+    end
+    create_model(types, "GeomCellQueryTestModel")
+end
+
+cell_query_call(f::F, sim, id, ::Val{name}) where {F,name} =
+    f(sim, id, name)
+
+@testset "NodeSharedCellList serial queries" begin
+    if mpi.size == 1
+        sim = create_simulation(cell_query_test_model)
+        queries = (
+            A(SVector(0.25f0, 0.25f0)),
+            A(SVector(0.25f0, 0.25f0)),
+            A(SVector(5f0, 7f0)),
+        )
+        neighbors = (
+            B((0.25, 0.25)), B((2.25, 0.25)), B((8.25, 0.25)),
+            B((2.25, 2.25)), B((0.25, 9.25)),
+        )
+        records = [(add_agent!(sim, a), a) for a in (queries..., neighbors...)]
+        finish_init!(sim; distribute=false)
+
+        definition = cell_query_test_definition
+        for name in (:dense, :sparse, :auto)
+            query = Val(name)
+            seen = Set{AgentID}()
+            apply!(sim, A, [A, B], []; neighborhoods=name) do a, id, sim
+                push!(seen, id)
+                origin = cell_query_test_position(a)
+                expected = [
+                    (other_id, projection(other))
+                    for (other_id, other) in records
+                    if other_id != id && geom_distance(
+                        definition.space, origin,
+                        cell_query_test_position(other),
+                    ) <= definition.radius
+                ]
+                @test length(expected) == (a.pos[2] == 7 ? 0 : 4)
+                for (eager, lazy, hits) in (
+                    (geom_neighbors, geom_neighbors_iter, expected),
+                    (geom_neighborids, geom_neighborids_iter, first.(expected)),
+                    (geom_neighborstates, geom_neighborstates_iter,
+                     last.(expected)),
+                )
+                    actual = @inferred cell_query_call(eager, sim, id, query)
+                    # Adaptive iterators can have either prepared layout.
+                    iter = if name === :auto
+                        cell_query_call(lazy, sim, id, query)
+                    else
+                        @inferred cell_query_call(lazy, sim, id, query)
+                    end
+                    @test actual isa Vector{eltype(hits)}
+                    @test eltype(iter) === eltype(hits)
+                    @test sort(actual) == sort(hits)
+                    @test sort(collect(iter)) == sort(hits)
+                end
+                nothing
+            end
+            @test seen == Set(other_id for (other_id, a) in records if a isa A)
+        end
+        finish_simulation!(sim)
+    end
+end
+
+struct CellQueryGridAgent
+    # Position on the test lattice.
+    pos::NTuple{2,Int16}
+end
+
+const grid_query_test_radius = 3.0
+
+const grid_query_test_cases = [
+    (; name=Symbol(nameof(typeof(metric)), "_", width, "_", layout),
+       space=GridSpace(((0, 11), (0, 11)); periodic=(true, false), metric),
+       width, layout)
+    for metric in (Euclidean(), Manhattan(), Chebyshev())
+    for width in (1, 3, 6)
+    for layout in (:dense, :sparse, :auto)
+]
+
+const grid_query_test_model = let
+    T = CellQueryGridAgent
+    types = ModelTypes() |> register_agenttype!(T)
+    for (; name, space, width, layout) in grid_query_test_cases
+        definition = GeometricNeighborhood(
+            space, a -> a.pos, T, T; radius=grid_query_test_radius,
+            cell_size=width, project=_ -> nothing,
+        )
+        register_geom_neighborhood!(
+            types, name, definition;
+            backend=NodeSharedCellList(cell_index=layout),
+        )
+    end
+    create_model(types, "GeomGridQueryTestModel")
+end
+
+@testset "NodeSharedCellList GridSpace queries" begin
+    if mpi.size == 1
+        sim = create_simulation(grid_query_test_model)
+        sites = (
+            (0, 0), (0, 0), (3, 0), (9, 0), (1, 2),
+            (2, 2), (3, 1), (0, 11), (6, 6),
+        )
+        records = map(sites) do site
+            state = CellQueryGridAgent(Int16.(site))
+            (add_agent!(sim, state), state.pos)
+        end
+        finish_init!(sim; distribute=false)
+
+        for (; name, space) in grid_query_test_cases
+            @testset "$name" begin
+                seen = Set{AgentID}()
+                T = CellQueryGridAgent
+                apply!(sim, T, T, []; neighborhoods=name) do state, id, sim
+                    push!(seen, id)
+                    expected = AgentID[
+                        other_id for (other_id, pos) in records
+                        if other_id != id &&
+                           geom_distance(space, state.pos, pos) <=
+                           grid_query_test_radius
+                    ]
+                    actual = geom_neighborids(sim, id, name)
+                    @test sort(actual) == sort(expected)
+                    nothing
+                end
+                @test seen == Set(first.(records))
+            end
+        end
+        finish_simulation!(sim)
+    end
+end
+
+@testset "NodeSharedCellList zero-byte query modes" begin
+    if mpi.size == 1
+        sim = create_simulation(geom_cell_model)
+        near = A(SVector(1f0, 1f0))
+        far = A(SVector(8f0, 8f0))
+        near_ids = (add_agent!(sim, near), add_agent!(sim, near))
+        add_agent!(sim, far)
+        finish_init!(sim; distribute=false)
+
+        for name in (:sparse, :auto)
+            query = Val(name)
+            apply!(sim, A, A, []; neighborhoods=name) do _, id, sim
+                expected = id in near_ids ? filter(!=(id), near_ids) : ()
+                ids = @inferred cell_query_call(
+                    geom_neighborids, sim, id, query,
+                )
+                iter = cell_query_call(geom_neighborids_iter, sim, id, query)
+                @test eltype(iter) === AgentID
+                @test ids == collect(iter) == AgentID[expected...]
+
+                for f in (
+                    geom_neighborstates, geom_neighborstates_iter,
+                    geom_neighbors, geom_neighbors_iter,
+                )
+                    @test_throws ArgumentError cell_query_call(f, sim, id, query)
+                end
+                nothing
+            end
+        end
+        finish_simulation!(sim)
+    end
+end
+
+include("geometric_query_regressions.jl")

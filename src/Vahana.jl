@@ -174,6 +174,7 @@ include("MPI.jl")
 
 include("GeometricSpace.jl")
 include("geom_backends/CellGeometry.jl")
+include("geom_backends/CellStencils.jl")
 include("GeometricNeighborhood.jl")
 include("GeometricMethods.jl")
 include("geom_backends/ReplicatedKDTree.jl")

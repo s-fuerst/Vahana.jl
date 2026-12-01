@@ -6,10 +6,32 @@ import plotly.graph_objects as go
 
 PRE_PHASES = ["prepare_read", "prepare_write", "prepare_spatial"]
 POST_PHASES = ["edges_remove", "edges_add", "finish_read", "finish_write", "finish_spatial"]
-PHASES = PRE_PHASES + ["transition"] + POST_PHASES
+CELL_PHASES = [
+    "cell_layout_select", "cell_collect_pack", "cell_exchange",
+    "cell_index_plan", "cell_shared_alloc", "cell_index_fill", "cell_publish",
+]
+PHASES = PRE_PHASES + CELL_PHASES + ["transition"] + POST_PHASES
 COLLECTIVES = {
     "alltoall", "alltoallv", "allreduce", "win_fence", "allgather", "allgatherv",
 }
+
+
+# Aggregate phases can contain MPI without a mechanism-level event.
+CELL_MPI_PHASES = {
+    "cell_exchange", "cell_index_plan", "cell_shared_alloc", "cell_publish",
+}
+
+
+def _selected_phase_rows(data: pd.DataFrame, selected: list[str]):
+    rows = data[data.phase.isin(selected)]
+    if "prepare_spatial" not in selected:
+        return rows
+    keys = ["transition_nr", "rank"]
+    parent = rows.loc[rows.phase == "prepare_spatial", keys]
+    covered = pd.MultiIndex.from_frame(rows[keys]).isin(
+        pd.MultiIndex.from_frame(parent)
+    )
+    return rows.loc[~(rows.phase.isin(CELL_PHASES) & covered)]
 
 
 def phases(events: pd.DataFrame) -> pd.DataFrame:
@@ -23,7 +45,17 @@ def phases(events: pd.DataFrame) -> pd.DataFrame:
     extra = []
     for (nr, rank), group in app.groupby(["transition_nr", "rank"], sort=False):
         group = group.sort_values(["start_ns", "dur_ns"], ascending=[True, False])
-        starts = np.sort(group.loc[group.kind.isin(COLLECTIVES), "start_ns"].to_numpy())
+        cell_build = group.label.isin(CELL_PHASES).any()
+        uses_mpi = group.kind.isin(COLLECTIVES) | group.label.isin(
+            CELL_MPI_PHASES
+        ) | (group.label.eq("cell_layout_select") & group.send_bytes.gt(0))
+        if cell_build:
+            uses_mpi |= group.label.eq("finish_spatial")
+        mpi = group.loc[uses_mpi]
+        mpi_labels = set(mpi.label)
+        starts = mpi.start_ns.to_numpy()
+        ends = (mpi.start_ns + mpi.dur_ns).to_numpy()
+        earliest_end = np.minimum.accumulate(ends[::-1])[::-1]
         max_end = -1
         top_pos = -1
         rows = []
@@ -32,7 +64,11 @@ def phases(events: pd.DataFrame) -> pd.DataFrame:
             nested = end <= max_end
             if not nested:
                 top_pos += 1
-            sync = row.kind in COLLECTIVES or np.searchsorted(starts, end, side="right") > np.searchsorted(starts, row.start_ns, side="right")
+            first = np.searchsorted(starts, row.start_ns, side="left")
+            sync = (
+                row.label in mpi_labels or
+                (first < len(starts) and earliest_end[first] <= end)
+            )
             rows.append((row, end, nested, top_pos, sync))
             max_end = max(max_end, end)
         transition_positions = [pos for row, _, nested, pos, _ in rows if not nested and row.label == "transition"]
@@ -62,7 +98,12 @@ def phases(events: pd.DataFrame) -> pd.DataFrame:
 def transition_summary(events: pd.DataFrame, all_names: list[str], phase: str | list[str], phase_data: pd.DataFrame) -> pd.DataFrame:
     selected = [phase] if isinstance(phase, str) else phase
     metadata = events.loc[events.label == "apply_total", ["transition_nr", "caller"]].drop_duplicates()
-    ranked = phase_data[phase_data.phase.isin(selected)].groupby(["transition_nr", "rank"], as_index=False).agg(duration_ms=("duration_ms", "sum"), gc_ms=("gc_ms", lambda s: s.sum(min_count=1))).merge(metadata, on="transition_nr", how="inner")
+    ranked = _selected_phase_rows(phase_data, selected).groupby(
+        ["transition_nr", "rank"], as_index=False
+    ).agg(
+        duration_ms=("duration_ms", "sum"),
+        gc_ms=("gc_ms", lambda s: s.sum(min_count=1)),
+    ).merge(metadata, on="transition_nr", how="inner")
     calls = ranked.groupby(["caller", "transition_nr"], as_index=False).duration_ms.max()
     timing = calls.groupby("caller").duration_ms.agg(Calls="count", **{"Mean phase (ms)": "mean", "Max phase (ms)": "max"})
     gc = ranked.groupby("caller").agg(duration=("duration_ms", "sum"), gc=("gc_ms", lambda s: s.sum(min_count=1)))
@@ -127,8 +168,7 @@ def step_figure(runs: list[tuple[str, pd.DataFrame]], names: list[str], cumulati
             calls = rows.groupby(["transition_nr", "step"], as_index=False).duration_ms.max()
         else:
             metadata = rows[["transition_nr", "step"]].drop_duplicates()
-            selected = phase_data[index]
-            selected = selected[selected.phase.isin(selected_phases)]
+            selected = _selected_phase_rows(phase_data[index], selected_phases)
             by_rank = selected.groupby(["transition_nr", "rank"], as_index=False).duration_ms.sum()
             calls = by_rank.groupby("transition_nr", as_index=False).duration_ms.max().merge(metadata, on="transition_nr", how="inner")
         steps = calls.groupby("step", as_index=False).duration_ms.sum().sort_values("step")
@@ -145,7 +185,9 @@ def step_figure(runs: list[tuple[str, pd.DataFrame]], names: list[str], cumulati
 def phase_figure(events: pd.DataFrame, phase_data: pd.DataFrame, names: list[str], phase: str | list[str], step: int | list[int] | None, active_name: str, ranks: list[int] | None = None) -> go.Figure:
     selected = [phase] if isinstance(phase, str) else phase
     meta = events.loc[events.label == "transition", ["transition_nr", "caller", "step"]].drop_duplicates()
-    data = phase_data[phase_data.phase.isin(selected)].merge(meta, on="transition_nr", how="inner")
+    data = _selected_phase_rows(phase_data, selected).merge(
+        meta, on="transition_nr", how="inner"
+    )
     if ranks is not None:
         data = data[data['rank'].isin(ranks)]
     data = data[data.caller.isin(names)]

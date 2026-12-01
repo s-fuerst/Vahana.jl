@@ -130,19 +130,20 @@ end
 ### NodeCellStaticData related
 
 """
-    NodeCellStaticData{G}
+    NodeCellStaticData{N,G}
 
-Store the fixed cell geometry of type `G`, the layout choice (possibly still
-`:auto`), and the cell ownership boundaries (which ranks are responsible for
-which cells).
+Store the fixed cell geometry, layout choice, ownership boundaries,
+and relative cell offsets for an N-dimensional neighborhood.
 """
-struct NodeCellStaticData{G}
+struct NodeCellStaticData{N,G}
     # Fixed cell geometry derived from the registered space and cell size.
     geometry::G
     # :dense or :sparse if fixed; :auto if the live agent count is needed.
     layout::Symbol
     # Half-open cell ownership boundaries in shared-memory rank order.
     cuts::Vector{UInt64}
+    # Precomputed candidate cell offsets relative to the query cell.
+    stencil::Vector{NTuple{N,Int64}}
 end
 
 """
@@ -154,7 +155,7 @@ function geom_static_type(registration::NodeCellRegistration)
     space = registration.definition.space
     N = length(space.bounds)
     G = space isa GridSpace ? GridCellGeometry{N} : ContinuousCellGeometry{N}
-    NodeCellStaticData{G}
+    NodeCellStaticData{N,G}
 end
 
 """
@@ -232,14 +233,22 @@ end
 """
     geom_static_data(registration)
 
-Build the fixed cell geometry, resolve the layout where possible, and
-partition the cells among the shared-memory ranks.
+Build the fixed cell geometry and precompute the stencil. Resolve the
+layout where possible and partition the cells among the shared-memory ranks.
 """
 function geom_static_data(registration::NodeCellRegistration)
-    geometry = _cell_geometry(registration.definition)
+    definition = registration.definition
+    geometry = _cell_geometry(definition)
     layout = _node_cell_layout(registration.backend, geometry.max_cell_id)
     cuts = _node_cell_cuts(geometry.max_cell_id, mpi.shmsize)
-    NodeCellStaticData(geometry, layout, cuts)
+    stencil = if geometry isa GridCellGeometry
+        _grid_stencil_offsets(geometry, definition.space, definition.radius)
+    else
+        _continuous_stencil_offsets(
+            geometry, definition.space, definition.radius,
+        )
+    end
+    NodeCellStaticData(geometry, layout, cuts, stencil)
 end
 
 ### NodeCellRecord
@@ -500,7 +509,14 @@ Exchange counts, headers, and records across `comm`. Reuse each packed
 owner block for the corresponding rank on every node. Return this rank's
 received headers and records.
 """
-function _node_cell_exchange(packed::NodeCellPacked, comm, shmsize::Int)
+function _node_cell_exchange(
+    packed::NodeCellPacked, comm, shmsize::Int; sim=nothing,
+)
+    record = sim !== nothing && instrumentation_enabled()
+    if record
+        _inst_begin!(sim, :cell_exchange)
+    end
+
     Count = MPI.API.MPI_Count
     Aint = MPI.API.MPI_Aint
     nranks = MPI.Comm_size(comm)
@@ -533,6 +549,21 @@ function _node_cell_exchange(packed::NodeCellPacked, comm, shmsize::Int)
         packed.records, send_counts[2, :], record_displs, recv_counts[2, :],
         comm,
     )
+    if record
+        header_bytes = sizeof(eltype(packed.headers))
+        record_bytes = sizeof(eltype(packed.records))
+        count_bytes = length(send_counts) * sizeof(Count)
+
+        sent = count_bytes +
+            sum(@view send_counts[1, :]) * header_bytes +
+            sum(@view send_counts[2, :]) * record_bytes
+        received = count_bytes +
+            length(headers) * header_bytes +
+            length(records) * record_bytes
+
+        _inst_end!(sim, :cell_exchange; sb=sent, rb=received)
+    end
+
     (; headers, records)
 end
 
@@ -736,7 +767,7 @@ Collectively exchange owner contributions, allocate and fill the shared
 index, and synchronize the windows before returning the prepared snapshot.
 """
 function _node_cell_build_prepared(
-    packed::NodeCellPacked{R}, static_data, layout::Symbol,
+    packed::NodeCellPacked{R}, static_data, layout::Symbol; sim=nothing,
 ) where {R}
     comm = mpi.shmcomm
     owner = mpi.shmrank + 1
@@ -744,60 +775,76 @@ function _node_cell_build_prepared(
     sparse = layout === :sparse
 
     # 1. Receive this owner's private headers and records.
-    received = _node_cell_exchange(packed, mpi.comm, mpi.shmsize)
-    cell_counts = _node_cell_owner_counts(received.headers)
-    local_nrecords = length(received.records)
+    received = _node_cell_exchange(packed, mpi.comm, mpi.shmsize; sim)
+    size_items = sparse ? 2 : 1
+    size_bytes = size_items * sizeof(Int)
+    plan = _inst_phase(sim, :cell_index_plan;
+                       sb=size_bytes, rb=size_bytes * mpi.shmsize) do
+        cell_counts = _node_cell_owner_counts(received.headers)
+        local_nrecords = length(received.records)
 
-    # 2. Exchange sizes and compute shared write ranges.
-    if sparse
-        # One column per owner: record count in row 1, cell count in row 2.
-        sizes = reshape(
-            MPI.Allgather([local_nrecords, length(cell_counts)], comm), 2, :,
-        )
-        record_starts = _node_cell_owner_starts(view(sizes, 1, :))
-        key_starts = _node_cell_owner_starts(view(sizes, 2, :))
-        if any(start -> start <= 0, key_starts)
+        # 2. Exchange sizes and compute shared write ranges.
+        if sparse
+            # One column per owner: record count in row 1, cell count in row 2.
+            sizes = reshape(
+                MPI.Allgather([local_nrecords, length(cell_counts)], comm),
+                2, :,
+            )
+            record_starts = _node_cell_owner_starts(view(sizes, 1, :))
+            key_starts = _node_cell_owner_starts(view(sizes, 2, :))
+            if any(start -> start <= 0, key_starts)
+                throw(OverflowError(
+                    "Shared cell-list key ranges are not representable.",
+                ))
+            end
+            index_start = key_starts[owner]
+            noffsets = last(key_starts)
+            nkeys = noffsets - 1
+        else
+            record_starts = _node_cell_owner_starts(
+                MPI.Allgather(local_nrecords, comm),
+            )
+            index_start = Int(cuts[owner]) + 1
+            noffsets = Int(last(cuts)) + 1
+            nkeys = 0
+        end
+        if any(start -> start <= 0, record_starts)
             throw(OverflowError(
-                "Shared cell-list key ranges are not representable.",
+                "Shared cell-list record ranges are not representable.",
             ))
         end
-        index_start = key_starts[owner]
-        noffsets = last(key_starts)
-        nkeys = noffsets - 1
-    else
-        record_starts = _node_cell_owner_starts(
-            MPI.Allgather(local_nrecords, comm),
-        )
-        index_start = Int(cuts[owner]) + 1
-        noffsets = Int(last(cuts)) + 1
-        nkeys = 0
+        nrecords = last(record_starts) - 1
+
+        (cell_counts, record_starts, index_start, nrecords, noffsets, nkeys)
     end
-    if any(start -> start <= 0, record_starts)
-        throw(OverflowError(
-            "Shared cell-list record ranges are not representable.",
-        ))
-    end
-    nrecords = last(record_starts) - 1
+    cell_counts, record_starts, index_start, nrecords, noffsets, nkeys = plan
 
     # 3. Allocate the shared arrays collectively, in the same order.
-    _node_cell_check_window_size(R, nrecords)
-    _node_cell_check_window_size(Int, noffsets)
-    if sparse
-        _node_cell_check_window_size(UInt64, nkeys)
-    end
-    records = _node_cell_shared_buffer(R, nrecords, comm)
-    offsets = _node_cell_shared_buffer(Int, noffsets, comm)
-    cell_keys = sparse ? _node_cell_shared_buffer(UInt64, nkeys, comm) : nothing
+    records, offsets, cell_keys = _inst_phase(sim, :cell_shared_alloc) do
+        _node_cell_check_window_size(R, nrecords)
+        _node_cell_check_window_size(Int, noffsets)
+        if sparse
+            _node_cell_check_window_size(UInt64, nkeys)
+        end
+        records = _node_cell_shared_buffer(R, nrecords, comm)
+        offsets = _node_cell_shared_buffer(Int, noffsets, comm)
+        cell_keys = if sparse
+            _node_cell_shared_buffer(UInt64, nkeys, comm)
+        end
 
+        (records, offsets, cell_keys)
+    end
     # 4. Write this owner's ranges from its private receive buffer.
-    _node_cell_place!(
-        records.values, offsets.values,
-        cell_keys === nothing ? nothing : cell_keys.values,
-        received.headers, received.records, cell_counts,
-        cuts[owner], cuts[owner + 1], record_starts[owner], index_start,
-    )
-    if mpi.shmrank == 0
-        offsets.values[end] = last(record_starts)
+    _inst_phase(sim, :cell_index_fill) do
+        _node_cell_place!(
+            records.values, offsets.values,
+            cell_keys === nothing ? nothing : cell_keys.values,
+            received.headers, received.records, cell_counts,
+            cuts[owner], cuts[owner + 1], record_starts[owner], index_start,
+        )
+        if mpi.shmrank == 0
+            offsets.values[end] = last(record_starts)
+        end
     end
 
     # 5. Publish the snapshot before exposing it to callbacks.
@@ -806,9 +853,11 @@ function _node_cell_build_prepared(
     else
         (records.window, offsets.window, cell_keys.window)
     end
-    foreach(MPI.Win_sync, windows)
-    MPI.Barrier(comm)
-    foreach(MPI.Win_sync, windows)
+    _inst_phase(sim, :cell_publish) do
+        foreach(MPI.Win_sync, windows)
+        MPI.Barrier(comm)
+        foreach(MPI.Win_sync, windows)
+    end
 
     if cell_keys === nothing
         NodeCellDensePrepared(records, offsets)
@@ -816,8 +865,6 @@ function _node_cell_build_prepared(
         NodeCellSparsePrepared(records, cell_keys, offsets)
     end
 end
-
-const NodeCellRuntime = NeighborhoodRuntime{<:NodeCellRegistration}
 
 """
     _node_cell_live_count(sim, types)
@@ -842,6 +889,8 @@ function _node_cell_live_count(sim, types)
     end
     live
 end
+
+const NodeCellRuntime = NeighborhoodRuntime{<:NodeCellRegistration}
 
 """
     _node_cell_layout_adaptive(static_data, live_neighbor_count)
@@ -891,18 +940,24 @@ function geom_prepare!(sim, runtime::NodeCellRuntime)
 
         layout = static_data.layout
         if layout === :auto
-            live = _node_cell_live_count(sim, definition.neighbor_types)
-            layout = _node_cell_layout_adaptive(static_data, live)
+            count_bytes = mpi.active ? sizeof(Int) : 0
+            layout = _inst_phase(sim, :cell_layout_select;
+                                 sb=count_bytes, rb=count_bytes * mpi.size) do
+                live = _node_cell_live_count(sim, definition.neighbor_types)
+                _node_cell_layout_adaptive(static_data, live)
+            end
         end
 
-        R = _node_cell_record_type(registration)
-        geometry = static_data.geometry
-        cells = Dict{UInt64,Vector{R}}[
-            _node_cell_collect_local(sim, registration, geometry, T)
-            for T in definition.neighbor_types
-        ]
-        packed = _node_cell_pack_local(static_data.cuts, cells)
-        _node_cell_build_prepared(packed, static_data, layout)
+        packed = _inst_phase(sim, :cell_collect_pack) do
+            R = _node_cell_record_type(registration)
+            geometry = static_data.geometry
+            cells = Dict{UInt64,Vector{R}}[
+                _node_cell_collect_local(sim, registration, geometry, T)
+                for T in definition.neighbor_types
+            ]
+            _node_cell_pack_local(static_data.cuts, cells)
+        end
+        _node_cell_build_prepared(packed, static_data, layout; sim)
     catch err
         if mpi.active
             details = (err, catch_backtrace())
@@ -933,85 +988,209 @@ function geom_release!(sim, runtime::NodeCellRuntime)
     nothing
 end
 
-### Grid stencil
+### Queries
 
 """
-    _grid_axis_gap(k, sites, cells)
+    _node_cell_record_range(prepared, key)
 
-Return a lower bound, in lattice steps, on the distance along one axis
-between buckets separated by offset `k`. The bound is zero for the same
-bucket and one for immediate neighbors. For larger offsets, add the
-combined width of the intervening buckets, rounded down to account for
-buckets that contain different numbers of sites.
+Return the one-based indices in `prepared.records.values` for the
+zero-based cell key. An unoccupied cell yields an empty range. Dense
+storage addresses the offset slot directly; sparse storage searches
+the sorted occupied keys.
 """
-@inline function _grid_axis_gap(k, sites, cells)
-    k == 0 ? Int64(0) : 1 + ((abs(k) - 1) * sites) ÷ cells
+@inline function _node_cell_record_range(
+    prepared::NodeCellDensePrepared, key::UInt64,
+)
+    offsets = prepared.offsets.values
+    slot = Int(key) + 1
+    offsets[slot]:(offsets[slot + 1] - 1)
 end
 
-"""
-    _grid_stencil_ranges(geometry, space, radius)
-
-Return a tuple of integer offset ranges, one per axis, that contains
-all candidate buckets relative to the querying agent's bucket. A
-movement of at most `steps` lattice steps can cross at most
-`cld(steps * cells, sites)` bucket boundaries, regardless of the starting
-site within the bucket.
-
-On a periodic axis, keep at most one shortest offset per target bucket.
-If the axis has an even number of buckets, keep the positive half-turn
-when it is reachable. For example, four buckets with full coverage use
-`-1:2` rather than `-2:2`, because `-2` and `2` wrap to the same bucket.
-"""
-function _grid_stencil_ranges(
-    geometry::GridCellGeometry{N}, space, radius,
-) where {N}
-    ntuple(Val(N)) do axis
-        sites = geometry.site_counts[axis]
-        cells = geometry.cell_counts[axis]
-
-        # Convert the largest possible lattice displacement to buckets.
-        steps = floor(Int64, min(radius, sites - 1))
-        reach = cld(steps * cells, sites)
-
-        if space.periodic[axis]
-            lo = -min(reach, (cells - 1) ÷ 2)
-            hi = min(reach, cells ÷ 2)
-            lo:hi
-        else
-            reach = min(reach, cells - 1)
-            -reach:reach
-        end
+@inline function _node_cell_record_range(
+    prepared::NodeCellSparsePrepared, key::UInt64,
+)
+    keys = prepared.keys.values
+    slot = searchsortedfirst(keys, key)
+    if slot <= length(keys) && keys[slot] == key
+        offsets = prepared.offsets.values
+        offsets[slot]:(offsets[slot + 1] - 1)
+    else
+        1:0
     end
 end
 
+# Resolve the result type once, before traversing the snapshot.
+_node_cell_result_type(::Type, ::Val{:id}) = AgentID
+_node_cell_result_type(
+    ::Type{NodeCellRecord{V,P}}, ::Val{:projection},
+) where {V,P} = P
+_node_cell_result_type(
+    ::Type{NodeCellRecord{V,P}}, ::Val{:pair},
+) where {V,P} = Tuple{AgentID,P}
+
+function _node_cell_result_type(
+    ::Type{<:NodeCellRecord0}, ::Union{Val{:projection},Val{:pair}},
+)
+    throw(ArgumentError(
+        "Cell-list queries with a zero-byte projection support only " *
+        "geom_neighborids and geom_neighborids_iter.",
+    ))
+end
+
+# Extract the requested result from a matching record.
+@inline _node_cell_result(record, ::Val{:id}) = record.id
+@inline _node_cell_result(record::NodeCellRecord, ::Val{:projection}) =
+    record.projection
+@inline _node_cell_result(record::NodeCellRecord, ::Val{:pair}) =
+    (record.id, record.projection)
+
 """
-    _grid_stencil_offsets(geometry, space, radius)
+    NodeCellQuery
 
-Return a lazy iterator over candidate bucket offsets relative to the
-querying agent's bucket. Apply `space.metric` to the lower bounds from
-[`_grid_axis_gap`](@ref) and compare the resulting distance with the
-original radius. Do not round the radius down for this comparison: a
-fractional Euclidean radius can include diagonals.
-
-The zero offset is included so the query can find other agents at the
-same site. The stencil does not guarantee that any record in a candidate
-bucket is within the radius; the query must check the actual distance.
+Iterate over exact matches in a published cell-list snapshot without
+buffering results. The index layout and result mode are fixed when the
+iterator is constructed.
 """
-function _grid_stencil_offsets(
-    geometry::GridCellGeometry{N}, space, radius,
-) where {N}
-    ranges = _grid_stencil_ranges(geometry, space, radius)
-    offsets = Iterators.product(ranges...)
+struct NodeCellQuery{T,D,S,V,N,M}
+    # Published snapshot with a concrete index layout.
+    prepared::D
+    # Space used for periodicity and exact distances.
+    space::S
+    # Maximum distance of a match.
+    radius::Float64
+    # Querying agent to exclude from the results.
+    id::AgentID
+    # Position used for exact distance checks.
+    position::V
+    # Zero-based cell indices of the query position.
+    origin::NTuple{N,Int64}
+    # Number of cells along each axis.
+    counts::NTuple{N,Int64}
+    # Precomputed offsets relative to the query cell.
+    stencil::Vector{NTuple{N,Int64}}
+    # Result mode selected by the public query.
+    mode::M
+end
 
-    Iterators.filter(offsets) do offset
-        gaps = ntuple(Val(N)) do axis
-            _grid_axis_gap(
-                offset[axis],
-                geometry.site_counts[axis],
-                geometry.cell_counts[axis],
+Base.IteratorSize(::Type{<:NodeCellQuery}) = Base.SizeUnknown()
+Base.eltype(::Type{<:NodeCellQuery{T}}) where {T} = T
+
+@inline function Base.iterate(iter::NodeCellQuery)
+    if isempty(iter.prepared.records.values)
+        nothing
+    else
+        iterate(iter, (0, 1, 0))
+    end
+end
+
+@inline function Base.iterate(iter::NodeCellQuery, state)
+    stencil_slot, record_slot, last_record = state
+    records = iter.prepared.records.values
+    result = nothing
+
+    while true
+        if record_slot <= last_record
+            record = records[record_slot]
+            record_slot += 1
+            if record.id != iter.id
+                distance = geom_distance(
+                    iter.space, iter.position, record.position,
+                )
+                if distance <= iter.radius
+                    result = (
+                        _node_cell_result(record, iter.mode),
+                        (stencil_slot, record_slot, last_record),
+                    )
+                    break
+                end
+            end
+        elseif stencil_slot < length(iter.stencil)
+            stencil_slot += 1
+            key = _stencil_key(
+                iter.counts, iter.space.periodic, iter.origin,
+                iter.stencil[stencil_slot],
             )
+            if key !== nothing
+                range = _node_cell_record_range(iter.prepared, key)
+                record_slot = first(range)
+                last_record = last(range)
+            end
+        else
+            break
+        end
+    end
+    result
+end
+
+const NodeCellPrepared{R} =
+    Union{NodeCellDensePrepared{R},NodeCellSparsePrepared{R}}
+
+"""
+    geom_results(runtime, id, position, mode)
+
+Construct a typed iterator over exact matches in the published snapshot.
+"""
+@inline function geom_results(runtime::NodeCellRuntime, id, position, mode)
+    prepared = runtime.prepared::NodeCellPrepared
+    definition = runtime.registration.definition
+
+    _node_cell_query(
+        prepared, runtime.static_data, definition.space, definition.radius,
+        id, position, mode,
+    )
+end
+
+_node_cell_check_distance(space, position) = nothing
+
+"""
+Check that every Manhattan distance from the query position fits the
+integer result type used by `geom_distance`.
+"""
+function _node_cell_check_distance(
+    space::GridSpace{N,B,Manhattan}, position,
+) where {N,B}
+    if asserting()
+        R = widen(promote_type(eltype(position), B))
+        max_distance = Int128(0)
+
+        for axis in 1:N
+            lo, hi = space.bounds[axis]
+            x = Int128(position[axis])
+            reach = if space.periodic[axis]
+                (Int128(hi) - Int128(lo) + 1) ÷ 2
+            else
+                max(x - Int128(lo), Int128(hi) - x)
+            end
+            max_distance += reach
         end
 
-        _geom_distance(space.metric, SVector{N,Int64}(gaps)) <= radius
+        @mayassert max_distance <= typemax(R) (
+            "Manhattan distance can exceed the integer result type $R."
+        )
     end
+    nothing
+end
+
+@inline function _node_cell_query(
+    prepared::NodeCellPrepared{R}, static_data::NodeCellStaticData{N},
+    space, radius, id, position, mode,
+) where {R,N}
+    T = _node_cell_result_type(R, mode)
+    V = fieldtype(R, :position)
+
+    @mayassert length(position) == N (
+        "Query position has the wrong dimension."
+    )
+
+    query_position = V(position)
+    geometry = static_data.geometry
+    origin = ntuple(Val(N)) do axis
+        _cell_axis_index(geometry, query_position, axis)
+    end
+    _node_cell_check_distance(space, query_position)
+
+    NodeCellQuery{T,typeof(prepared),typeof(space),V,N,typeof(mode)}(
+        prepared, space, radius, id, query_position, origin,
+        geometry.cell_counts, static_data.stencil, mode,
+    )
 end

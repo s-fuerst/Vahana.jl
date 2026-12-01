@@ -153,7 +153,8 @@ end
         cuts = Vahana._node_cell_cuts(cell_max, mpi.shmsize)
         # _node_cell_build_prepared consumes only the cuts field.
         static_data = Vahana.NodeCellStaticData(
-            GridSpace(((0, Int(cell_max)), (0, Int(cell_max)))), layout, cuts,
+            GridSpace(((0, Int(cell_max)), (0, Int(cell_max)))),
+            layout, cuts, NTuple{2,Int64}[],
         )
         (a, b) = cellfn(mpi.rank + 1, mpi.size, rec, R)
         packed = Vahana._node_cell_pack_local(cuts, [a, b])

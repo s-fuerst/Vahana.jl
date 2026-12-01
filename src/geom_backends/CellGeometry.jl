@@ -68,9 +68,8 @@ function _max_cell_id(cell_counts::NTuple{N,Int64}) where {N}
 end
 
 """
-Map an in-bounds integer position to its zero-based linear cell ID. For each
-axis, multiply the integer offset by the cell count before dividing by the
-site count, so fractional cell widths need no floating-point arithmetic.
+Map an in-bounds integer position to a zero-based linear cell ID, with
+the first axis varying fastest.
 """
 function _grid_cell_key(
     geometry::GridCellGeometry{N},
@@ -78,15 +77,8 @@ function _grid_cell_key(
 ) where {N,T<:SupportedGridCoordinate}
     cell_id = UInt64(0)
     for axis in N:-1:1
-        x = Int64(position[axis])
-        lo = geometry.lower[axis]
-        site_count = geometry.site_counts[axis]
-        cell_count = geometry.cell_counts[axis]
-        @mayassert lo <= x <= lo + (site_count - 1) """
-        Grid position is outside the space.
-        """
-        digit = ((x - lo) * cell_count) ÷ site_count
-        cell_id = cell_id * UInt64(cell_count) + UInt64(digit)
+        index = _cell_axis_index(geometry, position, axis)
+        cell_id = cell_id * UInt64(geometry.cell_counts[axis]) + UInt64(index)
     end
     cell_id
 end
@@ -162,10 +154,48 @@ function ContinuousCellGeometry(
 end
 
 """
-Map an in-bounds continuous position to its zero-based linear cell ID.
-The upper endpoint belongs to the last cell on a nonperiodic axis and to
-the first cell on a periodic axis. Other out-of-bounds coordinates are not
-wrapped here.
+    _cell_axis_index(geometry, position, axis)
+
+Return the zero-based cell index along `axis` for an in-bounds position.
+For continuous geometry, the upper endpoint maps to the first cell on a
+periodic axis and to the last cell otherwise.
+"""
+@inline function _cell_axis_index(
+    geometry::GridCellGeometry, position, axis,
+)
+    x = Int64(position[axis])
+    lo = geometry.lower[axis]
+    sites = geometry.site_counts[axis]
+    cells = geometry.cell_counts[axis]
+
+    @mayassert lo <= x <= lo + (sites - 1) (
+        "Grid position is outside the space."
+    )
+
+    ((x - lo) * cells) ÷ sites
+end
+
+@inline function _cell_axis_index(
+    geometry::ContinuousCellGeometry, position, axis,
+)
+    x = Float64(position[axis])
+    lo = geometry.lower[axis]
+    hi = geometry.upper[axis]
+    cells = geometry.cell_counts[axis]
+
+    @mayassert lo <= x <= hi "Continuous position is outside the space."
+
+    if x == hi
+        geometry.periodic[axis] ? Int64(0) : cells - 1
+    else
+        min(cells - 1, floor(Int64, (x - lo) / geometry.widths[axis]))
+    end
+end
+
+"""
+Map an in-bounds continuous position to a zero-based linear cell ID, with
+the first axis varying fastest. Use the same endpoint convention as
+[`_cell_axis_index`](@ref).
 """
 function _continuous_cell_key(
     geometry::ContinuousCellGeometry{N},
@@ -173,20 +203,17 @@ function _continuous_cell_key(
 ) where {N,T<:SupportedContinuousCoordinate}
     cell_id = UInt64(0)
     for axis in N:-1:1
-        x = Float64(position[axis])
-        lo = geometry.lower[axis]
-        hi = geometry.upper[axis]
-        count = geometry.cell_counts[axis]
-        @mayassert lo <= x <= hi "Continuous position is outside the space."
-
-        digit = if x == hi
-            geometry.periodic[axis] ? Int64(0) : count - 1
-        else
-            min(count - 1, floor(Int64, (x - lo) / geometry.widths[axis]))
-        end
-        cell_id = cell_id * UInt64(count) + UInt64(digit)
+        index = _cell_axis_index(geometry, position, axis)
+        cell_id = cell_id * UInt64(geometry.cell_counts[axis]) + UInt64(index)
     end
     cell_id
+end
+
+function _continuous_cell_key(
+    geometry::ContinuousCellGeometry{N},
+    position::NTuple{N,T},
+) where {N,T<:SupportedContinuousCoordinate}
+    _continuous_cell_key(geometry, SVector{N,T}(position))
 end
 
 """

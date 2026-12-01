@@ -20,6 +20,38 @@ from dash import no_update
 SAMPLE = Path(__file__).resolve().parents[2] / "h5" / "InstrumentationExample.h5"
 
 
+class CellListTraceTests(unittest.TestCase):
+    def test_aggregate_cell_phases(self):
+        def row(label, start, duration, sent=0, received=0):
+            return dict(label=label, start_ns=start * 1_000_000,
+                        dur_ns=duration * 1_000_000, duration_ms=duration,
+                        context="apply", caller="cell", rank=0, step=1,
+                        transition_nr=1, gc_pause_ns=0, kind="phase",
+                        send_bytes=sent, recv_bytes=received)
+
+        mib = 1 << 20
+        events = pd.DataFrame([
+            row("apply_total", 0, 20), row("prepare_spatial", 0, 14),
+            row("cell_collect_pack", 0, 2),
+            row("cell_exchange", 2, 4, mib, 2 * mib),
+            row("cell_shared_alloc", 6, 4),
+            row("cell_index_fill", 10, 2), row("cell_publish", 12, 2),
+            row("transition", 14, 4), row("finish_spatial", 18, 2),
+        ])
+        data = phases(events)
+        local = data.set_index("phase").duration_ms
+        self.assertEqual(local["pre_transition"], 4)
+        self.assertNotIn("post_transition", local.index)
+        selected = ["prepare_spatial", "cell_exchange", "cell_publish"]
+        result = transition_summary(events, ["cell"], selected, data).iloc[0]
+        self.assertEqual(result["Mean phase (ms)"], 14)
+        self.assertEqual(result["Mean apply barrier (ms)"], 0)
+        self.assertEqual(result["Apply sent (MiB)"], 1)
+        self.assertEqual(result["Apply received (MiB)"], 2)
+        details = filter_events(events, ["cell"], ["cell_exchange"], [0], None)
+        self.assertEqual(details.label.tolist(), ["cell_exchange"])
+
+
 class DashboardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
