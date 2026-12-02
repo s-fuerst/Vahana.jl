@@ -21,8 +21,9 @@ function _show_geom_neighborhoods(io::IO, registrations)
         for registration in registrations
             definition = registration.definition
             space = definition.space
-            print(io, "\n\t:", registration.name, " — ",
-                  nameof(typeof(space)), " (", length(space.bounds), "D, ",
+            print(io, "\n\t :", registration.name, " — ",
+                  nameof(typeof(space)), " (",
+                  Base.join(space.bounds, " x "), ", ",
                   nameof(typeof(space.metric)), "), radius=", definition.radius)
             print(io, "\n\t\tQuery: ", Base.join(definition.query_types, ", "),
                   " | Neighbors: ", Base.join(definition.neighbor_types, ", "))
@@ -276,9 +277,94 @@ function _printid(id, nrformatted = true)
     end
 end    
 
+function _show_geom_neighbors(sim, id, state, T, max, neighborstate,
+                              geom_max_agents)
+    registrations = sim.typeinfos.geom_neighborhoods
+    applicable = [
+        r for r in registrations if T in r.definition.query_types
+    ]
+
+    if !isempty(applicable)
+        printstyled("\nGeometric Neighborhood(s):"; color = :cyan)
+
+        for registration in applicable
+            definition = registration.definition
+            total = sum(
+                num_agents(sim, neighborT, false)
+                for neighborT in unique(definition.neighbor_types);
+                init=0,
+            )
+
+            printstyled("\n    :$(registration.name)"; color = :yellow)
+
+            if total > geom_max_agents
+                print(
+                    "\n\tSearch skipped: $total agents exceed the limit of " *
+                    "$geom_max_agents (geom_max_agents).",
+                )
+            else
+                query_pos = definition.position_func(state)
+                shown = 0
+                found = 0
+
+                for neighborT in definition.neighbor_types
+                    read = simfield(sim, neighborT).read
+                    immortal = has_hint(sim, neighborT, :Immortal, :Agent)
+                    neighbor_type_id = sim.typeinfos.nodes_type2id[neighborT]
+
+                    for i in eachindex(read.state)
+                        if !immortal && read.died[i]
+                            continue
+                        end
+
+                        neighbor_id = agent_id(neighbor_type_id, AgentNr(i))
+                        if neighbor_id == id
+                            continue
+                        end
+
+                        neighbor = read.state[i]
+                        filter = definition.neighbor_filter
+                        if filter !== nothing && !filter(neighbor)
+                            continue
+                        end
+
+                        neighbor_pos = definition.position_func(neighbor)
+                        distance = geom_distance(
+                            definition.space, query_pos, neighbor_pos,
+                        )
+                        if distance <= definition.radius
+                            found += 1
+                            if shown < max
+                                print("\n\t")
+                                _printid(neighbor_id)
+                                for field in fieldnames(typeof(neighbor))
+                                    if neighborstate == true ||
+                                       field in neighborstate
+                                        value = getfield(neighbor, field)
+                                        print(" $field=$value,")
+                                    end
+                                end
+                                shown += 1
+                            end
+                        end
+                    end
+                end
+
+                if found == 0
+                    print("\n\t(no neighbors)")
+                elseif found > shown
+                    print("\n\t... ($(found - shown) not shown)")
+                end
+            end
+        end
+    end
+end
+
 """
-    show_agent(sim, Type{T}, [id=0; max=5, neighborstate = []]) 
-    show_agent(sim, id=0; [max=5, neighborstate = []]) 
+    show_agent(sim, Type{T}, [id=0; max=5, neighborstate=[],
+               geom_max_agents=100_000])
+    show_agent(sim, id=0; [max=5, neighborstate=[],
+               geom_max_agents=100_000])
 
 Display detailed information about the agent with ID `id`, or in the
 case that id is a value < 2^36, the information of the nth agent of
@@ -295,12 +381,17 @@ Keyword arguments:
 
 If a field of an agent on the source side of an edge is listed in the
 `neighborstate` vector, the value of this field will be also shown.
+
+`geom_max_agents` limits the number of local agents searched per geometric
+neighborhood. It counts agents of the neighborhood's distinct neighbor
+types before filtering. The default is 100,000.
 """
 function show_agent(sim::Simulation,
                     t::Type{T},
                     id = 0;
                     max::Int = 5,
-                    neighborstate = []) where T
+                    neighborstate = [],
+                    geom_max_agents::Int = 100_000) where T
     if !sim.initialized
         println("show_agent can not be called before finish_init!.")
         return
@@ -416,6 +507,7 @@ function show_agent(sim::Simulation,
             end
         end
     end
+    _show_geom_neighbors(sim, id, as, T, max, neighborstate, geom_max_agents)
     println()
 
     # set this back to the state at the beginning of the function

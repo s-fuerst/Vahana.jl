@@ -10,6 +10,21 @@ struct Euclidean <: GeometricMetric end
 struct Manhattan <: GeometricMetric end
 struct Chebyshev <: GeometricMetric end
 
+function _geom_metric(metric)
+    if metric === :euclidean
+        Euclidean()
+    elseif metric === :manhattan || metric === :manhatten
+        Manhattan()
+    elseif metric === :chebyshev
+        Chebyshev()
+    else
+        throw(ArgumentError(
+            "Metric must be :euclidean, :manhattan, :manhatten, " *
+            "or :chebyshev.",
+        ))
+    end
+end
+
 const SupportedGridCoordinate = Union{Int8,Int16,Int32,Int64}
 const SupportedContinuousCoordinate = Union{Float16,Float32,Float64}
 const SupportedBound = Union{
@@ -19,6 +34,24 @@ const SupportedBound = Union{
 
 abstract type GeometricSpace end
 
+"""
+    GridSpace(bounds; periodic=false, metric=:chebyshev)
+
+Create a discrete geometric space.
+
+`bounds` is a tuple or vector containing one `(lower, upper)` tuple per
+axis, for example `((0, 100), (0, 50))`. Bounds use signed integer
+coordinates and are inclusive.
+
+`periodic` may be a Boolean applied to every axis or a Boolean per axis.
+
+`metric` must be `:chebyshev`, `:euclidean`, or `:manhattan`. The legacy
+spelling `:manhatten` is also accepted.
+
+Grid geometric functions accept positions as tuples, vectors, or
+`CartesianIndex` values. Movement vectors may also be `CartesianIndex`
+values. Position and displacement results are static vectors.
+"""
 struct GridSpace{N,B,M<:GeometricMetric} <: GeometricSpace
     bounds::NTuple{N,Tuple{B,B}}
     periodic::NTuple{N,Bool}
@@ -27,18 +60,19 @@ struct GridSpace{N,B,M<:GeometricMetric} <: GeometricSpace
     function GridSpace(
         bounds::NTuple{N,Tuple{B,B}},
         periodic::NTuple{N,Bool},
-        metric::M,
-    ) where {N,B,M<:GeometricMetric}
-        _validate_geom_space(bounds, metric, true)
+        metric,
+    ) where {N,B}
+        metric_value = _geom_metric(metric)
+        _validate_geom_space(bounds, metric_value, true)
         _validate_grid_periods(bounds, periodic)
-        new{N,B,M}(bounds, periodic, metric)
+        new{N,B,typeof(metric_value)}(bounds, periodic, metric_value)
     end
 end
 
 function GridSpace(
     bounds;
     periodic=false,
-    metric=Euclidean(),
+    metric=:chebyshev,
 )
     bounds_normalized = _geom_bounds(bounds)
     periodic_normalized = _geom_periodic(periodic, length(bounds_normalized))
@@ -46,6 +80,21 @@ function GridSpace(
     GridSpace(bounds_normalized, periodic_normalized, metric)
 end
 
+"""
+    ContinuousSpace(bounds; periodic=false, metric=:euclidean)
+
+Create a continuous geometric space.
+
+`bounds` is a tuple or vector containing one `(lower, upper)` tuple per
+axis, for example `((0.0, 100.0), (0.0, 50.0))`. Bounds may use signed
+integers or floating-point values. The upper bound is excluded on
+periodic axes and included on nonperiodic axes.
+
+`periodic` may be a Boolean applied to every axis or a Boolean per axis.
+
+`metric` must be `:euclidean`, `:manhattan`, or `:chebyshev`. The legacy
+spelling `:manhatten` is also accepted.
+"""
 struct ContinuousSpace{N,B,M<:GeometricMetric} <: GeometricSpace
     bounds::NTuple{N,Tuple{B,B}}
     periodic::NTuple{N,Bool}
@@ -54,18 +103,19 @@ struct ContinuousSpace{N,B,M<:GeometricMetric} <: GeometricSpace
     function ContinuousSpace(
         bounds::NTuple{N,Tuple{B,B}},
         periodic::NTuple{N,Bool},
-        metric::M,
-    ) where {N,B,M<:GeometricMetric}
-        _validate_geom_space(bounds, metric, false)
+        metric,
+    ) where {N,B}
+        metric_value = _geom_metric(metric)
+        _validate_geom_space(bounds, metric_value, false)
         _validate_continuous_periods(bounds, periodic)
-        new{N,B,M}(bounds, periodic, metric)
+        new{N,B,typeof(metric_value)}(bounds, periodic, metric_value)
     end
 end
 
 function ContinuousSpace(
     bounds;
     periodic=false,
-    metric=Euclidean(),
+    metric=:euclidean,
 )
     bounds_normalized = _geom_bounds(bounds)
     periodic_normalized = _geom_periodic(periodic, length(bounds_normalized))
@@ -155,7 +205,22 @@ function _geom_periodic(periodic, dimensions::Int)
     periodic_normalized
 end
 
+_geom_coordinates(pos) = pos
+_geom_coordinates(pos::CartesianIndex) = Tuple(pos)
+
+"""
+    geom_wrap(space, pos, clamp_nonperiodic=false)
+
+Wrap the coordinates of `pos` on periodic axes of `space`.
+
+On nonperiodic axes, an out-of-bounds coordinate raises an `ArgumentError`
+unless `clamp_nonperiodic` is `true`, in which case it is clamped to the
+nearest bound.
+
+Returns the resulting position as a static vector.
+"""
 function geom_wrap(space::GridSpace{N,B}, pos, clamp_nonperiodic::Bool=false) where {N,B}
+    pos = _geom_coordinates(pos)
     T = eltype(pos)
 
     @mayassert length(pos) == N
@@ -242,7 +307,21 @@ function geom_wrap(space::ContinuousSpace{N}, pos, clamp_nonperiodic::Bool=false
     SVector{N,T}(coordinates)
 end
 
+"""
+    geom_move(space, pos, move_vector)
+
+Move from the valid position `pos` along `move_vector`.
+
+On periodic axes, the resulting position wraps around. If the movement
+would cross a nonperiodic boundary, the entire movement is shortened to
+stop at the first such boundary. Grid coordinates are rounded to the
+nearest integer.
+
+Returns the resulting position as a static vector.
+"""
 function geom_move(space::GridSpace{N,B}, pos, move_vector) where {N,B}
+    pos = _geom_coordinates(pos)
+    move_vector = _geom_coordinates(move_vector)
     T = eltype(pos)
     R = widen(B)
 
@@ -326,7 +405,17 @@ function geom_move(space::ContinuousSpace{N}, pos, move_vector) where {N}
     result
 end
 
+"""
+    geom_displacement(space, from, to)
+
+Return the displacement vector from `from` to `to` in `space`.
+
+On periodic axes, use the shortest displacement along each axis. The result
+is a static vector.
+"""
 function geom_displacement(space::GridSpace{N,B}, from, to) where {N,B}
+    from = _geom_coordinates(from)
+    to = _geom_coordinates(to)
     @mayassert length(from) == N && length(to) == N
     @mayassert eltype(from) <: SupportedGridCoordinate
     @mayassert eltype(to) <: SupportedGridCoordinate
@@ -386,6 +475,12 @@ function geom_displacement(space::ContinuousSpace{N}, from, to) where {N}
     SVector{N,Float64}(coordinates)
 end
 
+"""
+    geom_distance(space, a, b)
+
+Return the distance between positions `a` and `b`, using the metric of
+`space` and the shortest displacement along periodic axes.
+"""
 function geom_distance(space::GeometricSpace, a, b)
     _geom_distance(space.metric, geom_displacement(space, a, b))
 end
@@ -418,7 +513,16 @@ function _geom_distance(::Chebyshev, delta)
     maximum(abs, delta)
 end
 
+"""
+    geom_isvalidposition(space, pos)
+
+Check whether `pos` is a valid position in `space`.
+
+A position must have one coordinate per axis and lie within the bounds.
+For periodic axes of a continuous space, the upper bound is excluded.
+"""
 function geom_isvalidposition(space::GridSpace{N}, pos) where {N}
+    pos = _geom_coordinates(pos)
     @mayassert length(pos) == N
     @mayassert all(value -> value isa SupportedGridCoordinate, pos)
 

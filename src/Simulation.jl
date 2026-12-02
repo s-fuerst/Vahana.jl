@@ -761,8 +761,7 @@ in the tutorial](tutorial1.md#Applying-Transition-Functions)
 
 Use `neighborhoods` to select registered geometric neighborhoods for this
 transition. Pass `nothing`, a name such as `:food`, or a vector of names.
-Include the query and neighbor agent types of each selected neighborhood
-in `read`. All MPI ranks must select the same neighborhoods in the same order.
+All MPI ranks must select the same neighborhoods in the same order.
 """
 function apply!(sim::Simulation,
          func::Function,
@@ -803,6 +802,16 @@ function apply!(sim::Simulation,
     # necessary
     call = applicable(iterate, call) ? call : [ call ]
     read = applicable(iterate, read) ? read : [ read ]
+    read = DataType[read...]
+    prepared_read = unique(read)
+    for runtime in runtimes
+        definition = runtime.registration.definition
+        for T in (definition.query_types..., definition.neighbor_types...)
+            if !(T in prepared_read)
+                push!(prepared_read, T)
+            end
+        end
+    end
     write = applicable(iterate, write) ? write : [ write ]
     add_existing = applicable(iterate, add_existing) ?
         add_existing : [ add_existing ]
@@ -820,13 +829,13 @@ function apply!(sim::Simulation,
     inst_items = instrumentation_enabled() ?
         Int64[_local_live_agent_count(sim, T) for T in call] : nothing
 
-    readableET = filter(w -> w in sim.typeinfos.edges_types, read)
+    readableET = filter(w -> w in sim.typeinfos.edges_types, prepared_read)
     foreach(readableET) do T
         _inst_phase(sim, :prepare_read, T) do
             prepare_read!(sim, read, T)
         end
     end
-    readableAT = filter(w -> w in sim.typeinfos.nodes_types, read)
+    readableAT = filter(w -> w in sim.typeinfos.nodes_types, prepared_read)
     foreach(readableAT) do T
         _inst_phase(sim, :prepare_read, T) do
             prepare_read!(sim, read, T)
@@ -915,7 +924,7 @@ function apply!(sim::Simulation,
         end
     end
     
-    foreach(read) do T
+    foreach(prepared_read) do T
         _inst_phase(sim, :finish_read, T) do
             finish_read!(sim, T)
         end

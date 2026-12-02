@@ -295,6 +295,49 @@ end
 register_global!(name, init_value::T) where T =
     types -> register_global!(types, name, init_value) 
 
+"""
+    register_geom_neighborhood!(
+        types, name, definition; backend=ReplicatedKDTree(),
+    )
+    register_geom_neighborhood!(
+        types, name, space, query_types, neighbor_types;
+        backend=ReplicatedKDTree(), kwargs...,
+    )
+
+Register a geometric neighborhood under the symbol `name` and return `types`.
+
+The first form registers a [`GeometricNeighborhood`](@ref) definition.
+The second constructs one from `space`, `query_types`, `neighbor_types`, and
+the optional keyword arguments described below. Register all involved agent
+types first, and register the neighborhood before calling
+[`create_model`](@ref).
+
+The optional `backend` selects the search implementation and defaults to
+[`ReplicatedKDTree`](@ref). It can be specified with either form.
+
+In the second form, `position_func` maps an agent state to its position and
+defaults to `state -> state.pos`. The optional `neighbor_filter` selects
+eligible neighbor states; by default, no filter is applied. The `radius`
+sets the maximum neighbor distance and defaults to `1`.
+
+The optional `project` function maps an eligible neighbor state to the
+value returned by a query. It defaults to `identity`. If a common concrete
+projection result type cannot be inferred, it can be specified with
+`project_type`.
+
+The optional `cell_size` sets the target cell width for cell-based search.
+By default, it is set to `radius`, or to `1` for a zero-radius grid
+neighborhood. The optional `weight` sets a relative partitioning weight
+and does not change query results. It defaults to `1.0`. These options are
+passed to the [`GeometricNeighborhood`](@ref) constructor.
+
+A pipeable version of `register_geom_neighborhood!` is also available,
+enabling the construction of a Model via a sequence of `register_*`
+calls. This pipeline starts with `ModelTypes()` as the source and
+terminates in the [`create_model`](@ref) function as the destination.
+
+See also [`GeometricNeighborhood`](@ref) and [`apply!`](@ref).
+"""
 function register_geom_neighborhood!(
     types::ModelTypes,
     name::Symbol,
@@ -331,7 +374,7 @@ function register_geom_neighborhood!(
             ))
         end
 
-        position_type = inferred_type(definition.posfunc, agent_type)
+        position_type = inferred_type(definition.position_func, agent_type)
 
         @assert isconcretetype(position_type) (
             "Cannot infer position type for $agent_type in neighborhood $name"
@@ -341,8 +384,8 @@ function register_geom_neighborhood!(
 
         @mayassert !(position_type <: Tuple) ||
             all(T -> T === coordinate_type, fieldtypes(position_type)) """
-        All coordinates returned by posfunc for $agent_type in neighborhood $name \
-        must have the same type.
+        All coordinates returned by position_func for $agent_type in \
+        neighborhood $name must have the same type.
         """
 
         @assert coordinate_type <: supported_coordinates (
@@ -391,5 +434,30 @@ register_geom_neighborhood!(
     name::Symbol, definition::T; kwargs...
 ) where {T<:GeometricNeighborhood} =
     types -> register_geom_neighborhood!(types, name, definition; kwargs...)
+
+function register_geom_neighborhood!(
+    types::ModelTypes,
+    name::Symbol,
+    space::GeometricSpace,
+    query_types,
+    neighbor_types;
+    backend::GeometricBackend=ReplicatedKDTree(),
+    kwargs...,
+)
+    definition = GeometricNeighborhood(
+        space, query_types, neighbor_types; kwargs...,
+    )
+    register_geom_neighborhood!(types, name, definition; backend)
+end
+
+register_geom_neighborhood!(
+    name::Symbol,
+    space::GeometricSpace,
+    query_types,
+    neighbor_types;
+    kwargs...,
+) = types -> register_geom_neighborhood!(
+    types, name, space, query_types, neighbor_types; kwargs...,
+)
 
 

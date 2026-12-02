@@ -23,25 +23,127 @@ function geom_results end
     """
 
     state = agentstate(sim, id, agent_type)
-    position = definition.posfunc(state)
+    position = definition.position_func(state)
     geom_results(runtime, id, position, mode)
 end
 
+"""
+    geom_neighborids_iter(sim, id, name)
+
+Iterate over the IDs of neighbors of agent `id` in the geometric
+neighborhood `name`.
+
+If no neighbors are found, the result is an empty iterator.
+
+Use this function only inside an `apply!` callback, with `name` included
+in the `neighborhoods` argument of that `apply!` call. The result order
+is unspecified.
+
+# See also
+[`geom_neighborstates_iter`](@ref), [`geom_neighbors_iter`](@ref),
+[`geom_neighborids`](@ref), [`geom_neighborstates`](@ref),
+[`geom_neighbors`](@ref), [`apply!`](@ref).
+"""
 @inline geom_neighborids_iter(sim, id, name::Symbol) =
     _geom_query_iter(sim, id, name, Val(:id))
 
+"""
+    geom_neighborstates_iter(sim, id, name)
+
+Iterate over the projected states of neighbors of agent `id` in the
+geometric neighborhood `name`.
+
+If no neighbors are found, the result is an empty iterator.
+
+Use this function only inside an `apply!` callback, with `name` included
+in the `neighborhoods` argument of that `apply!` call. The result order
+is unspecified.
+
+# See also
+[`geom_neighborids_iter`](@ref), [`geom_neighbors_iter`](@ref),
+[`geom_neighborids`](@ref), [`geom_neighborstates`](@ref),
+[`geom_neighbors`](@ref), [`apply!`](@ref).
+"""
 @inline geom_neighborstates_iter(sim, id, name::Symbol) =
     _geom_query_iter(sim, id, name, Val(:projection))
 
+"""
+    geom_neighbors_iter(sim, id, name)
+
+Iterate over `(neighbor_id, projection)` pairs for agent `id` in the
+geometric neighborhood `name`.
+
+If no neighbors are found, the result is an empty iterator.
+
+Use this function only inside an `apply!` callback, with `name` included
+in the `neighborhoods` argument of that `apply!` call. The result order
+is unspecified.
+
+# See also
+[`geom_neighborids_iter`](@ref), [`geom_neighborstates_iter`](@ref),
+[`geom_neighborids`](@ref), [`geom_neighborstates`](@ref),
+[`geom_neighbors`](@ref), [`apply!`](@ref).
+"""
 @inline geom_neighbors_iter(sim, id, name::Symbol) =
     _geom_query_iter(sim, id, name, Val(:pair))
 
+"""
+    geom_neighborids(sim, id, name)
+
+Return a vector containing the IDs of neighbors of agent `id` in the
+geometric neighborhood `name`.
+
+If no neighbors are found, the result is an empty vector.
+
+Use this function only inside an `apply!` callback, with `name` included
+in the `neighborhoods` argument of that `apply!` call. The result order
+is unspecified.
+
+# See also
+[`geom_neighborids_iter`](@ref), [`geom_neighborstates_iter`](@ref),
+[`geom_neighbors_iter`](@ref), [`geom_neighborstates`](@ref),
+[`geom_neighbors`](@ref), [`apply!`](@ref).
+"""
 @inline geom_neighborids(sim, id, name::Symbol) =
     collect(geom_neighborids_iter(sim, id, name))
 
+"""
+    geom_neighborstates(sim, id, name)
+
+Return a vector containing the projected states of neighbors of agent `id`
+in the geometric neighborhood `name`.
+
+If no neighbors are found, the result is an empty vector.
+
+Use this function only inside an `apply!` callback, with `name` included
+in the `neighborhoods` argument of that `apply!` call. The result order
+is unspecified.
+
+# See also
+[`geom_neighborids_iter`](@ref), [`geom_neighborstates_iter`](@ref),
+[`geom_neighbors_iter`](@ref), [`geom_neighborids`](@ref),
+[`geom_neighbors`](@ref), [`apply!`](@ref).
+"""
 @inline geom_neighborstates(sim, id, name::Symbol) =
     collect(geom_neighborstates_iter(sim, id, name))
 
+"""
+    geom_neighbors(sim, id, name)
+
+Return a vector containing `(neighbor_id, projection)` pairs for agent `id`
+in the geometric neighborhood `name`.
+
+If no neighbors are found, the result is an empty vector.
+
+Use this function only inside an `apply!` callback, with `name` included
+in the `neighborhoods` argument of that `apply!` call. The result order
+is unspecified.
+
+# See also
+[`geom_neighborids_iter`](@ref), [`geom_neighborstates_iter`](@ref),
+[`geom_neighbors_iter`](@ref), [`geom_neighborids`](@ref),
+[`geom_neighborstates`](@ref), [`apply!`](@ref).
+"""
 @inline geom_neighbors(sim, id, name::Symbol) =
     collect(geom_neighbors_iter(sim, id, name))
 
@@ -85,7 +187,7 @@ function _geom_collect_mortal_neighbors(
         if !read.died[i]
             state = read.state[i]
             if filter === nothing || filter(state)
-                push!(positions, definition.posfunc(state))
+                push!(positions, definition.position_func(state))
                 push!(ids, agent_id(agent_type_id, AgentNr(i)))
                 push!(projections, definition.project(state))
             end
@@ -102,7 +204,7 @@ function _geom_collect_immortal_neighbors(
     base_id = agent_id(agent_type_id, AgentNr(0))
 
     if filter === nothing
-        positions = V[definition.posfunc(state) for state in states]
+        positions = V[definition.position_func(state) for state in states]
         ids = collect(base_id .+ (1:length(states)))
         projections = if project === identity && T === P
             states
@@ -116,7 +218,7 @@ function _geom_collect_immortal_neighbors(
         for i in eachindex(states)
             state = states[i]
             if filter(state)
-                push!(positions, definition.posfunc(state))
+                push!(positions, definition.position_func(state))
                 push!(ids, base_id + i)
                 push!(projections, project(state))
             end

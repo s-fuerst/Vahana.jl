@@ -10,6 +10,30 @@ Vahana.enable_asserts(true)
 
 include(joinpath(@__DIR__, "..", "src", "GeometricSpace.jl"))
 
+@testset "Grid CartesianIndex inputs" begin
+    space = GridSpace(((1, 10), (1, 10)); periodic=(true, false))
+    a = CartesianIndex(9, 5)
+    b = CartesianIndex(2, 6)
+    movement = CartesianIndex(3, 1)
+
+    @test geom_isvalidposition(space, a)
+    @test !geom_isvalidposition(space, CartesianIndex(0, 5))
+    @test geom_wrap(space, CartesianIndex(12, 12), true) == SVector(2, 10)
+
+    for pos in (a, Tuple(a), SVector(Tuple(a)))
+        for delta in (movement, Tuple(movement), SVector(Tuple(movement)))
+            @test geom_move(space, pos, delta) == SVector(2, 6)
+        end
+    end
+
+    for from in (a, Tuple(a), SVector(Tuple(a)))
+        for to in (b, Tuple(b), SVector(Tuple(b)))
+            @test geom_displacement(space, from, to) == SVector(3, 1)
+            @test geom_distance(space, from, to) == 3
+        end
+    end
+end
+
 @testset "Valid space bounds" begin
     for T in (Int8, Int16, Int32, Int64)
         @test GridSpace([(typemin(T), typemax(T))]) isa GridSpace
@@ -25,7 +49,7 @@ include(joinpath(@__DIR__, "..", "src", "GeometricSpace.jl"))
 
     @testset "Lossless promotion of bound types" begin
         space = GridSpace(((Int8(0), Int16(100)),))
-        @test space isa GridSpace{1,Int16,Euclidean}
+        @test space isa GridSpace{1,Int16,Chebyshev}
 
         space = ContinuousSpace(((Float32(0), Float64(1)),))
         @test space isa ContinuousSpace{1,Float64,Euclidean}
@@ -100,12 +124,17 @@ end
 @testset "Space metrics" begin
     @test :Manhattan in names(Vahana)
 
+    @test GridSpace([(0, 10)]).metric isa Chebyshev
+    @test ContinuousSpace([(0, 10)]).metric isa Euclidean
+
     for Space in (GridSpace, ContinuousSpace)
         @testset "$Space" begin
-            @test Space([(0, 10)]).metric isa Euclidean
-
-            for Metric in (Euclidean, Manhattan, Chebyshev)
-                @test Space([(0, 10)]; metric=Metric()).metric isa Metric
+            for (metric, Metric) in (
+                (:euclidean, Euclidean),
+                (:manhattan, Manhattan),
+                (:chebyshev, Chebyshev),
+            )
+                @test Space([(0, 10)]; metric).metric isa Metric
             end
 
             @test_throws ArgumentError Space(
@@ -681,13 +710,13 @@ end
 end
 
 @testset "Geometric distance" begin
-    for (Metric, expected) in (
-        (Euclidean, 5),
-        (Manhattan, 7),
-        (Chebyshev, 4),
+    for (metric, Metric, expected) in (
+        (:euclidean, Euclidean, 5),
+        (:manhattan, Manhattan, 7),
+        (:chebyshev, Chebyshev, 4),
     )
         @testset "$Metric" begin
-            grid = GridSpace([(0, 9), (0, 9)]; metric=Metric())
+            grid = GridSpace([(0, 9), (0, 9)]; metric=metric)
             distance = geom_distance(
                 grid, SVector{2,Int8}(1, 1), SVector{2,Int8}(4, 5)
             )
@@ -700,7 +729,7 @@ end
             end
 
             continuous = ContinuousSpace(
-                [(0, 10), (0, 10)]; metric=Metric()
+                [(0, 10), (0, 10)]; metric=metric
             )
             @test geom_distance(
                 continuous, SVector{2,Float32}(1, 1),
@@ -713,7 +742,7 @@ end
             )
                 periodic = Space(
                     [(0, upper), (0, upper)];
-                    periodic=true, metric=Metric(),
+                    periodic=true, metric=metric,
                 )
 
                 distance = geom_distance(periodic, a, b)
@@ -729,7 +758,7 @@ end
                 @test iszero(geom_distance(periodic, a, a))
             end
 
-            wide_grid = GridSpace([(-128, 127)]; metric=Metric())
+            wide_grid = GridSpace([(-128, 127)]; metric=metric)
             @test geom_distance(
                 wide_grid, SVector(Int8(-128)), SVector(Int8(127))
             ) == 255

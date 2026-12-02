@@ -394,17 +394,23 @@ end
 
 ###
 
+_raster_position(pos) = CartesianIndex(pos)
+
+_raster_position(pos::SVector{N,T}) where {N,T<:Integer} =
+    CartesianIndex(Tuple(pos))
+
 """
     cellid(sim, name::Symbol, pos)
 
 Returns the ID of the agent (node) from the raster `name` at the
-position `pos`. `pos` must be of type CartesianIndex or a Dims{N}.
+position `pos`. `pos` may be a `CartesianIndex`, an integer tuple, or an
+`SVector` of integers.
 
 See also [`add_raster!`](@ref), [`move_to!`](@ref),
 [`add_edge!`](@ref) and [`agentstate`](@ref)
 """
 function cellid(sim, name::Symbol, pos)
-    sim.rasters[name][CartesianIndex(pos)]
+    sim.rasters[name][_raster_position(pos)]
 end
 
 
@@ -413,7 +419,8 @@ end
 
 Creates up to two edges of type between the agent with ID `id` and the cell from the raster `name` at the position `pos`.
 
-`pos` must be of type CartesianIndex or a Dims{N}. 
+`pos` may be a `CartesianIndex`, an integer tuple, or an `SVector` of
+integers.
 
 `edge_from_raster` is the edge that will be added with the cell as
 source node and the agent as target node. `edge_from_raster` can be
@@ -453,7 +460,7 @@ function move_to!(sim,
     if mpi.isroot || sim.initialized
         raster = sim.rasters[name]
         dims = size(raster)
-        pos = CartesianIndex(pos)
+        pos = _raster_position(pos)
 
         if ! only_surrounding
             if ! isnothing(edge_from_raster)

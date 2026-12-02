@@ -19,7 +19,7 @@ space = ContinuousSpace([(0,10),(0,10)])
 
 @testset "Geometric registration" begin
     types = ModelTypes() |> register_agenttype!(A) |> register_agenttype!(B)
-    d = GeometricNeighborhood(space, position, A, [A, B]; project=projection)
+    d = GeometricNeighborhood(space, A, [A, B]; project=projection)
     @test register_geom_neighborhood!(types, :nearby, d) === types
     r = only(types.geom_neighborhoods)
     # A and B use different position types, but projection gives both the same result type.
@@ -31,12 +31,12 @@ space = ContinuousSpace([(0,10),(0,10)])
     @test last(types.geom_neighborhoods).backend.leafsize == 8
 
     # The default identity projection returns A for A and B for B, not one common type.
-    identity_definition = GeometricNeighborhood(space, position, A, [A, B])
+    identity_definition = GeometricNeighborhood(space, A, [A, B])
     @test_throws AssertionError register_geom_neighborhood!(types, :identity, identity_definition)
 
     # Hide the return type from inference to exercise the explicit project_type path.
     explicit = GeometricNeighborhood(
-        space, position, A, B;
+        space, A, B;
         project=a -> Base.inferencebarrier(projection(a)),
         project_type=NamedTuple{(:x,),Tuple{Float64}},
     )
@@ -47,36 +47,63 @@ space = ContinuousSpace([(0,10),(0,10)])
     @test_throws AssertionError register_geom_neighborhood!(missing, :missing, d)
 
     gridtypes = ModelTypes() |> register_agenttype!(G)
-    grid = GeometricNeighborhood(GridSpace([(0,10),(0,10)]), position, G, G)
+    grid = GeometricNeighborhood(GridSpace([(0,10),(0,10)]), G, G)
     register_geom_neighborhood!(gridtypes, :grid, grid)
     # The coordinate type comes from the Int16 position, not the grid bounds.
     @test only(gridtypes.geom_neighborhoods).coordinate_type === Int16
     @test only(gridtypes.geom_neighborhoods).project_type === G
 
     mixed_position(g::G) = (Int8(g.pos[1]), g.pos[2])
-    mixed = GeometricNeighborhood(grid.space, mixed_position, G, G)
+    mixed = GeometricNeighborhood(
+        grid.space, G, G; position_func=mixed_position,
+    )
     @test_throws AssertionError register_geom_neighborhood!(gridtypes, :mixed, mixed)
 end
 
+@testset "Register geometric neighborhood without a definition" begin
+    types = ModelTypes() |> register_agenttype!(A)
+
+    @test register_geom_neighborhood!(types, :direct, space, A, A) === types
+    direct = only(types.geom_neighborhoods)
+    @test direct.backend isa ReplicatedKDTree
+    @test direct.definition.position_func(A(SVector(1f0, 2f0))) ==
+          SVector(1f0, 2f0)
+
+    position_func = a -> reverse(a.pos)
+    @test (types |> register_geom_neighborhood!(
+        :piped, space, A, A;
+        position_func, radius=2, project=projection,
+        backend=NodeSharedCellList(cell_index=:sparse),
+    )) === types
+    piped = last(types.geom_neighborhoods)
+    @test piped.definition.position_func === position_func
+    @test piped.definition.radius == 2.0
+    @test piped.definition.project === projection
+    @test piped.backend isa NodeSharedCellList
+    @test piped.backend.cell_index === :sparse
+end
+
 @testset "Geometric neighborhood cell size" begin
-    default_width = GeometricNeighborhood(space, position, A, A; radius=2)
+    default_width = GeometricNeighborhood(space, A, A; radius=2)
     @test default_width.radius === 2.0
     @test default_width.cell_size === 2.0
 
     for width in (0.5, 2.0, 8.0)
-        definition = GeometricNeighborhood(space, position, A, A; radius=2, cell_size=width)
+        definition = GeometricNeighborhood(
+            space, A, A; radius=2, cell_size=width,
+        )
         @test definition.radius === 2.0
         @test definition.cell_size === width
     end
 
     grid_space = GridSpace(((0, 9), (0, 9)))
-    grid = GeometricNeighborhood(grid_space, position, G, G; radius=0)
+    grid = GeometricNeighborhood(grid_space, G, G; radius=0)
     @test grid.radius === 0.0
     @test grid.cell_size === 1.0
 
     for invalid_width in (0.0, -1.0, Inf, NaN)
         @test_throws ArgumentError GeometricNeighborhood(
-            space, position, A, A; cell_size=invalid_width,
+            space, A, A; cell_size=invalid_width,
         )
     end
 end
@@ -84,7 +111,7 @@ end
 @testset "NodeSharedCellList registration and geometry" begin
     types = ModelTypes() |> register_agenttype!(A) |> register_agenttype!(G)
 
-    continuous = GeometricNeighborhood(space, position, A, A; radius=2)
+    continuous = GeometricNeighborhood(space, A, A; radius=2)
     @test register_geom_neighborhood!(
         types, :default_width, continuous; backend=NodeSharedCellList(),
     ) === types
@@ -101,7 +128,7 @@ end
     @test static.geometry.cell_counts == (5, 5)
     @test static.cuts == Vahana._node_cell_cuts(UInt64(24), mpi.shmsize)
 
-    explicit = GeometricNeighborhood(space, position, A, A; radius=2, cell_size=4)
+    explicit = GeometricNeighborhood(space, A, A; radius=2, cell_size=4)
     @test (types |> register_geom_neighborhood!(
         :explicit_width, explicit; backend=NodeSharedCellList(cell_index=:sparse),
     )) === types
@@ -111,7 +138,7 @@ end
 
     grid_space = GridSpace(((0, 9), (0, 9)))
     grid = GeometricNeighborhood(
-        grid_space, position, G, G; radius=0, cell_size=2, project=_ -> nothing,
+        grid_space, G, G; radius=0, cell_size=2, project=_ -> nothing,
     )
     register_geom_neighborhood!(types, :grid, grid; backend=NodeSharedCellList(cell_index=:dense))
     registration = last(types.geom_neighborhoods)
@@ -122,7 +149,7 @@ end
     @test static.stencil == [(0, 0)]
 
     for radius in (0.0, -1.0, Inf, NaN)
-        invalid = GeometricNeighborhood(space, position, A, A; radius, cell_size=1.0)
+        invalid = GeometricNeighborhood(space, A, A; radius, cell_size=1.0)
         @test_throws ArgumentError register_geom_neighborhood!(
             types, :invalid_radius, invalid; backend=NodeSharedCellList(),
         )
@@ -132,7 +159,7 @@ end
         types, :invalid_layout, continuous; backend=NodeSharedCellList(cell_index=:other),
     )
 
-    nonbits = GeometricNeighborhood(space, position, A, A; project=a -> [a.pos[1]])
+    nonbits = GeometricNeighborhood(space, A, A; project=a -> [a.pos[1]])
     @test_throws ArgumentError register_geom_neighborhood!(
         types, :invalid_projection, nonbits; backend=NodeSharedCellList(),
     )
@@ -237,14 +264,14 @@ end
 @testset "Independent agents in geometric neighborhoods" begin
     types = ModelTypes() |> register_agenttype!(A, :Independent) |> register_agenttype!(B)
 
-    overlapping = GeometricNeighborhood(space, position, A, [A, B]; project=projection)
+    overlapping = GeometricNeighborhood(space, A, [A, B]; project=projection)
     @test_throws ArgumentError register_geom_neighborhood!(types, :overlapping, overlapping)
     @test isempty(types.geom_neighborhoods)
 
-    query_only = GeometricNeighborhood(space, position, A, B)
+    query_only = GeometricNeighborhood(space, A, B)
     @test register_geom_neighborhood!(types, :query_only, query_only) === types
 
-    neighbor_only = GeometricNeighborhood(space, position, B, A)
+    neighbor_only = GeometricNeighborhood(space, B, A)
     @test register_geom_neighborhood!(types, :neighbor_only, neighbor_only) === types
 end
 
@@ -256,24 +283,24 @@ end
 geom_test_types() = ModelTypes() |> register_agenttype!(A) |> register_edgetype!(GeomTestEdge)
 
 const geom_model = geom_test_types() |>
-    register_geom_neighborhood!(:nearby, GeometricNeighborhood(space, position, A, A)) |>
+    register_geom_neighborhood!(:nearby, GeometricNeighborhood(space, A, A)) |>
     register_geom_neighborhood!(
-        :projected, GeometricNeighborhood(space, position, A, A; project=projection),
+        :projected, GeometricNeighborhood(space, A, A; project=projection),
     ) |>
     create_model("GeomTestModel")
 const geom_empty_model = create_model(geom_test_types(), "GeomTestEmptyModel")
 
 const geom_cell_model = geom_test_types() |>
     register_geom_neighborhood!(
-        :dense, GeometricNeighborhood(space, position, A, A; project=projection);
+        :dense, GeometricNeighborhood(space, A, A; project=projection);
         backend=NodeSharedCellList(cell_index=:dense),
     ) |>
     register_geom_neighborhood!(
-        :sparse, GeometricNeighborhood(space, position, A, A; project=_ -> nothing);
+        :sparse, GeometricNeighborhood(space, A, A; project=_ -> nothing);
         backend=NodeSharedCellList(cell_index=:sparse),
     ) |>
     register_geom_neighborhood!(
-        :auto, GeometricNeighborhood(space, position, A, A; project=_ -> nothing);
+        :auto, GeometricNeighborhood(space, A, A; project=_ -> nothing);
         backend=NodeSharedCellList(),
     ) |>
     create_model("GeomTestCellModel")
@@ -365,13 +392,13 @@ struct CellCollectEmptyProjection end
     grid = GridSpace(((0, 4 * mpi.size - 1), (0, 3)))
     position_calls = Int[]
     project_calls = Int[]
-    posfunc(a) = (push!(position_calls, a.label); a.pos)
+    position_func(a) = (push!(position_calls, a.label); a.pos)
     project(a) = (push!(project_calls, a.label); 10 * a.label)
     keep(a) = !(a.label in (4, 7))
 
     function register_collection(name, projection; neighbor_filter=nothing)
         definition = GeometricNeighborhood(
-            grid, posfunc, mortal, [mortal, immortal];
+            grid, mortal, [mortal, immortal]; position_func=position_func,
             radius=1, cell_size=2, project=projection, neighbor_filter,
         )
         register_geom_neighborhood!(types, name, definition; backend=NodeSharedCellList())
@@ -739,8 +766,8 @@ end
 @testset "GridSpace stencil" begin
     @testset "Metric thresholds at width two" begin
         bounds = ((0, 9), (0, 9))
-        manhattan = GridSpace(bounds; metric=Manhattan())
-        euclidean = GridSpace(bounds; metric=Euclidean())
+        manhattan = GridSpace(bounds; metric=:manhattan)
+        euclidean = GridSpace(bounds; metric=:euclidean)
         geometry = Vahana.GridCellGeometry(manhattan, 2.0)
         offsets(grid, radius) =
             Vahana._grid_stencil_offsets(geometry, grid, radius)
@@ -759,7 +786,7 @@ end
 
         # Offset (-2, 1) has axis gaps (3, 1) at this cell width.
         for (metric, threshold) in (
-            (Manhattan(), 4.0), (Euclidean(), sqrt(10.0)), (Chebyshev(), 3.0),
+            (:manhattan, 4.0), (:euclidean, sqrt(10.0)), (:chebyshev, 3.0),
         )
             grid = GridSpace(bounds; metric)
             @test (-2, 1) ∉ offsets(grid, prevfloat(threshold))
@@ -790,7 +817,7 @@ end
             mod(key, columns), div(key, columns)
         end
 
-        for metric in (Manhattan(), Euclidean(), Chebyshev())
+        for metric in (:manhattan, :euclidean, :chebyshev)
             grid = GridSpace(bounds; periodic, metric)
             for radius in (1.0, 1.5, 3.0, 4.0)
                 offsets = Vahana._grid_stencil_offsets(geometry, grid, radius)
@@ -814,9 +841,9 @@ end
     @testset "Metric pruning" begin
         bounds = ((0.0, 6.0), (0.0, 6.0))
         for (metric, radius, keep_corner) in (
-            (Manhattan(), 1.5, false),
-            (Euclidean(), 1.25, false),
-            (Chebyshev(), 1.25, true),
+            (:manhattan, 1.5, false),
+            (:euclidean, 1.25, false),
+            (:chebyshev, 1.25, true),
         )
             space = ContinuousSpace(bounds; metric)
             geometry = Vahana.ContinuousCellGeometry(space, 1.0)
@@ -837,7 +864,7 @@ end
         y = SVector(0.7777777777777776)
         radius = y[1] - x[1]
 
-        for metric in (Manhattan(), Chebyshev(), Euclidean())
+        for metric in (:manhattan, :chebyshev, :euclidean)
             space = ContinuousSpace(((-1.0, 1.0),); metric)
             geometry = Vahana.ContinuousCellGeometry(space, 0.22)
             @test geometry.cell_counts == (9,)
@@ -896,8 +923,8 @@ cell_query_test_position(a) = SVector{2,Float64}(position(a))
 
 const cell_query_test_definition = GeometricNeighborhood(
     ContinuousSpace(((0, 10), (0, 10)); periodic=(true, false)),
-    cell_query_test_position, A, [A, B]; radius=2.0, cell_size=0.5,
-    project=projection,
+    A, [A, B]; position_func=cell_query_test_position,
+    radius=2.0, cell_size=0.5, project=projection,
 )
 
 const cell_query_test_model = let
@@ -979,10 +1006,10 @@ end
 const grid_query_test_radius = 3.0
 
 const grid_query_test_cases = [
-    (; name=Symbol(nameof(typeof(metric)), "_", width, "_", layout),
+    (; name=Symbol(metric, "_", width, "_", layout),
        space=GridSpace(((0, 11), (0, 11)); periodic=(true, false), metric),
        width, layout)
-    for metric in (Euclidean(), Manhattan(), Chebyshev())
+    for metric in (:euclidean, :manhattan, :chebyshev)
     for width in (1, 3, 6)
     for layout in (:dense, :sparse, :auto)
 ]
@@ -992,7 +1019,7 @@ const grid_query_test_model = let
     types = ModelTypes() |> register_agenttype!(T)
     for (; name, space, width, layout) in grid_query_test_cases
         definition = GeometricNeighborhood(
-            space, a -> a.pos, T, T; radius=grid_query_test_radius,
+            space, T, T; radius=grid_query_test_radius,
             cell_size=width, project=_ -> nothing,
         )
         register_geom_neighborhood!(

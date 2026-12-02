@@ -28,7 +28,7 @@ Implement contiguous ownership ranges and require equal numbers of ranks per nod
 
 ## 2. Collect rank-local cell vectors
 
-- Iterate over the local neighbor agents. Use the per-type collection logic in `src/GeometricMethods.jl` as the semantic reference for mortality, filters, projection, and IDs. For each surviving neighbor, evaluate `posfunc` once, compute its cell, and `push!` its record into that cell's typed vector. Allocate vectors only for occupied cells.
+- Iterate over the local neighbor agents. Use the per-type collection logic in `src/GeometricMethods.jl` as the semantic reference for mortality, filters, projection, and IDs. For each surviving neighbor, evaluate `position_func` once, compute its cell, and `push!` its record into that cell's typed vector. Allocate vectors only for occupied cells.
 - `(position, ID, projection)` is the full record shape, not an unconditional storage format. Omit the projection field when the registered projection type has zero size, including `Nothing`; the query API still returns the corresponding typed value. Keep the ID field in every record.
 - The result is a set of rank-local cell vectors keyed by cell. Do not flatten or sort the records, compute index offsets, or build the dense or sparse published index at this stage.
 

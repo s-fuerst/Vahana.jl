@@ -10,7 +10,7 @@ Geometric neighborhoods are used within regular `apply!` transitions via the `ge
 
 The following applies:
 
-- Only the position of the searching agent is considered. The position is provided by the `posfunc` of the selected `GeometricNeighborhood`.
+- Only the position of the searching agent is considered. The position is provided by the `position_func` of the selected `GeometricNeighborhood`.
 - The radius is defined in the neighborhood definition, not during the search call.
 - Neighborhoods and their backends are registered in `ModelTypes` before `create_model`.
 - `apply!` selects registered neighborhoods. Search calls within the transition do not communicate with each other.
@@ -75,7 +75,9 @@ Internally, this is normalized to `NTuple{N,Bool}`. Wrapping and periodic distan
 
 ### Position Mapping in Neighborhood
 
-Each `GeometricNeighborhood` receives a `posfunc` that maps agent states to positions in the referenced space. The same function can have multiple type-specific methods:
+Each `GeometricNeighborhood` uses `position_func` to map agent states to
+positions in the referenced space. The default is `state -> state.pos`.
+A custom function can have multiple type-specific methods:
 
 ```julia
 struct Predator
@@ -99,19 +101,24 @@ physical = ContinuousSpace(
 
 Here, different fields are read without type checks in a common function implementation. Vahana's separate state arrays per concrete agent type allow specialized loops and inlining of the appropriate method.
 
-`physical_position` is passed to the neighborhood as `posfunc` (see Section 3). Multiple neighborhoods can use the same space with different position functions. For example, a person has both a housing and a workplace position in the same city space:
+Pass `physical_position` as the `position_func` keyword (see Section 3).
+Multiple neighborhoods can use the same space with different position
+functions. For example, a person can have a home and a workplace position
+in the same city space:
 
 ```julia
 city = ContinuousSpace([(0.0, 100.0), (0.0, 100.0)]; periodic = false)
 
 near_home = GeometricNeighborhood(
-    city, p -> p.home_position, Person, Person;
+    city, Person, Person;
+    position_func = p -> p.home_position,
     radius = 2.0,
     project = p -> p.home_position,
 )
 
 near_work = GeometricNeighborhood(
-    city, p -> p.work_position, Person, Person;
+    city, Person, Person;
+    position_func = p -> p.work_position,
     radius = 2.0,
     project = p -> p.work_position,
 )
@@ -121,9 +128,9 @@ Here, `Person` refers to an agent type with both position fields. The position m
 
 ### Coordinate Type and Type Derivation
 
-**The default coordinate type of a registered neighborhood is derived from the return type of its `posfunc`, not from the boundary values of the space.** For the `physical_position` function shown above with `Predator` and `Prey`, the internal representation is therefore `SVector{2,Float32}`, even though the boundaries of `physical` are specified as integers.
+**The default coordinate type of a registered neighborhood is derived from the return type of its `position_func`, not from the boundary values of the space.** For the `physical_position` function shown above with `Predator` and `Prey`, the internal representation is therefore `SVector{2,Float32}`, even though the boundaries of `physical` are specified as integers.
 
-In `register_geom_neighborhood!`, the involved `query_types` and `neighbor_types` are known. For all these types, the neighborhood's `posfunc` is checked and its internal coordinate type is determined. The registration does not require example agents; empty populations must work. The derived type belongs to the validated metadata of the registration; the shared space object is not modified. Different neighborhoods of the same space can use different valid coordinate types.
+In `register_geom_neighborhood!`, the involved `query_types` and `neighbor_types` are known. For all these types, the neighborhood's `position_func` is checked and its internal coordinate type is determined. The registration does not require example agents; empty populations must work. The derived type belongs to the validated metadata of the registration; the shared space object is not modified. Different neighborhoods of the same space can use different valid coordinate types.
 
 Valid coordinate categories are:
 
@@ -159,7 +166,8 @@ Space type and index remain independent. Even a continuous space can be indexed 
 
 ```julia
 nearby_prey = GeometricNeighborhood(
-    physical, physical_position, Predator, Prey;
+    physical, Predator, Prey;
+    position_func = physical_position,
     neighbor_filter = prey -> prey.age > 0,
     radius = 2.0,
     project = prey -> (; prey.coordinates, prey.age),
@@ -168,7 +176,9 @@ nearby_prey = GeometricNeighborhood(
 ```
 
 - `space`: referenced spatial geometry, independent of position assignment.
-- `posfunc`: pure position function on the readable snapshot for queriers and queried; may differ between neighborhoods of the same space.
+- `position_func`: optional pure position function on the readable snapshot
+  for queriers and queried; defaults to `state -> state.pos` and may differ
+  between neighborhoods of the same space.
 - `query_types`: querying agent types.
 - `neighbor_types`: queried agent types.
 - `radius`: fixed search radius for the first version; not part of later search calls.
@@ -364,7 +374,7 @@ The shared `apply!` lifecycle calls preparation and deallocation on all involved
 
 #### Search Path and Iterators
 
-The shared code determines the agent type with `type_of(sim, id)`, checks it against `query_types` using `@mayassert`, reads its read-state with `agentstate(sim, id, agent_type)`, and determines position with `posfunc`. The query uses the ID of the currently executing agent. Whether it is called at all is decided by the model transition.
+The shared code determines the agent type with `type_of(sim, id)`, checks it against `query_types` using `@mayassert`, reads its read-state with `agentstate(sim, id, agent_type)`, and determines position with `position_func`. The query uses the ID of the currently executing agent. Whether it is called at all is decided by the model transition.
 
 `geom_results` may internally inspect a superset of candidates, such as agents in clipped cells or candidates from periodic search images. Its iterator yields only neighbors with distance `<= radius` according to the exact space metric, excluding the searcher and avoiding duplicate output of the same agent. Backends use the shared spatial distance for necessary exact checks. Neither hit indices nor payload layout are part of the backend interface.
 
@@ -380,7 +390,7 @@ Test all six search forms against the same complete reference, including empty r
 
 Through registration in `ModelTypes`, Vahana knows all declared neighborhoods, independent of the selection during the current `apply!`:
 
-- Spaces and neighborhood-specific position mappings (`posfunc`);
+- Spaces and neighborhood-specific position mappings (`position_func`);
 - directed type relationships;
 - radii and metrics;
 - neighbor filters;
@@ -435,7 +445,7 @@ The helper functions work with the space object and positions, not full agent st
 
 ### Type Rules of Helper Functions
 
-Space type (`GridSpace` or `ContinuousSpace`) and scalar coordinate type (`Int32`, `Float32`, etc.) must be distinguished. Without explicit coordinate type specification at the space, the passed positions determine the types of the helper functions; a neighborhood or its `posfunc` is not needed for this.
+Space type (`GridSpace` or `ContinuousSpace`) and scalar coordinate type (`Int32`, `Float32`, etc.) must be distinguished. Without explicit coordinate type specification at the space, the passed positions determine the types of the helper functions; a neighborhood or its `position_func` is not needed for this.
 
 - `geom_wrap(space, pos, clamp_nonperiodic=false)` returns an `SVector` with the coordinate type of `pos`.
 - `geom_move(space, pos, move_vector)` returns an `SVector` with the coordinate type of the input position `pos`. The type of `move_vector` may widen intermediate calculations but does not change the target coordinate type. For `GridSpace`, the rounding described below applies.

@@ -3,7 +3,7 @@ function cell_query_oracle(records, id, pos, definition)
         (other_id, definition.project(other))
         for (other_id, other) in records
         if other_id != id && geom_distance(
-            definition.space, pos, definition.posfunc(other),
+            definition.space, pos, definition.position_func(other),
         ) <= definition.radius
     ]
     sort!(expected; by=first)
@@ -21,9 +21,58 @@ function cell_query_check_forms(sim, id, name, expected)
     @test sort(collect(geom_neighborstates_iter(sim, id, name))) == states
 end
 
+const cell_query_multiple_types_model = let
+    types = geom_test_types() |> register_agenttype!(B)
+    definition = GeometricNeighborhood(
+        ContinuousSpace(((0, 10), (0, 10))),
+        [A, B], [A, B];
+        position_func=cell_query_test_position,
+        radius=1.0,
+        project=projection,
+    )
+    for layout in (:dense, :sparse, :auto)
+        register_geom_neighborhood!(
+            types, layout, definition;
+            backend=NodeSharedCellList(cell_index=layout),
+        )
+    end
+    create_model(types, "GeomCellMultipleQueryTypesModel")
+end
+
+@testset "NodeSharedCellList multiple query types" begin
+    if mpi.size == 1
+        sim = create_simulation(cell_query_multiple_types_model)
+        a_near = add_agent!(sim, A(SVector(1f0, 1f0)))
+        a_far = add_agent!(sim, A(SVector(5f0, 1f0)))
+        b_near = add_agent!(sim, B((1.5, 1.0)))
+        b_far = add_agent!(sim, B((9.0, 1.0)))
+        finish_init!(sim; distribute=false)
+
+        expected = Dict(
+            a_near => [(b_near, (x=1.5,))],
+            a_far => Tuple{AgentID,NamedTuple{(:x,),Tuple{Float64}}}[],
+            b_near => [(a_near, (x=1.0,))],
+            b_far => Tuple{AgentID,NamedTuple{(:x,),Tuple{Float64}}}[],
+        )
+
+        for name in (:dense, :sparse, :auto)
+            seen = Set{AgentID}()
+            for T in (A, B)
+                apply!(sim, T, [A, B], []; neighborhoods=name) do _, id, sim
+                    push!(seen, id)
+                    cell_query_check_forms(sim, id, name, expected[id])
+                    nothing
+                end
+            end
+            @test seen == Set(keys(expected))
+        end
+        finish_simulation!(sim)
+    end
+end
+
 function cell_query_continuous_definition(domain, width, radius)
     GeometricNeighborhood(
-        domain, cell_query_test_position, B, B;
+        domain, B, B; position_func=cell_query_test_position,
         cell_size=width, radius, project=projection,
     )
 end
@@ -31,12 +80,12 @@ end
 const cell_query_continuous_cases = let
     bounds = ((0.0, 8.0), (0.0, 8.0))
     cases = [
-        (; name=Symbol(nameof(typeof(metric)), "_", width, "_", layout),
+        (; name=Symbol(metric, "_", width, "_", layout),
            definition=cell_query_continuous_definition(
                ContinuousSpace(bounds; periodic=(true, false), metric),
                width, 2.0,
            ), backend=NodeSharedCellList(cell_index=layout))
-        for metric in (Euclidean(), Manhattan(), Chebyshev())
+        for metric in (:euclidean, :manhattan, :chebyshev)
         for width in (0.5, 2.0, 4.0)
         for layout in (:dense, :sparse, :auto)
     ]
@@ -56,7 +105,7 @@ const cell_query_continuous_model = let
     for (; name, definition, backend) in cell_query_continuous_cases
         register_geom_neighborhood!(types, name, definition; backend)
     end
-    base = only(filter(c -> c.name === Symbol("Euclidean_2.0_dense"),
+    base = only(filter(c -> c.name === Symbol("euclidean_2.0_dense"),
                        cell_query_continuous_cases))
     register_geom_neighborhood!(
         types, :kd, base.definition; backend=ReplicatedKDTree(),
@@ -78,7 +127,7 @@ end
         finish_init!(sim; distribute=false)
 
         runtimes = sim.geom_neighborhoods
-        base = getproperty(runtimes, Symbol("Euclidean_2.0_dense"))
+        base = getproperty(runtimes, Symbol("euclidean_2.0_dense"))
         @test runtimes.short.static_data.geometry == base.static_data.geometry
         @test runtimes.long.static_data.geometry == base.static_data.geometry
         @test length(runtimes.short.static_data.stencil) <
@@ -128,20 +177,20 @@ const cell_query_round_radius = cell_query_round_y - cell_query_round_x
 
 const cell_query_boundary_cases = let
     rounded = [
-        (; name=Symbol(:rounded_, nameof(typeof(metric)), :_, layout),
+        (; name=Symbol(:rounded_, metric, :_, layout),
            definition=GeometricNeighborhood(
                ContinuousSpace(((-1.0, 1.0),); metric),
-               cell_query_line_position, B, B;
+               B, B; position_func=cell_query_line_position,
                radius=cell_query_round_radius, cell_size=0.22,
                project=projection,
            ), layout)
-        for metric in (Euclidean(), Manhattan(), Chebyshev())
+        for metric in (:euclidean, :manhattan, :chebyshev)
         for layout in (:dense, :sparse)
     ]
     domain = ContinuousSpace(((-1.0, 1.0),); periodic=true)
     full = [
         (; name=Symbol(:full_, layout), definition=GeometricNeighborhood(
-               domain, cell_query_line_position, B, B;
+               domain, B, B; position_func=cell_query_line_position,
                radius=2.0, cell_size=0.5, project=projection,
            ), layout)
         for layout in (:dense, :sparse, :auto)
@@ -196,13 +245,13 @@ end
 const cell_query_small_grid_cases = let
     bounds = ((0, 7), (0, 7))
     [
-        (; name=Symbol(nameof(typeof(metric)), :_, suffix),
+        (; name=Symbol(metric, :_, suffix),
            definition=GeometricNeighborhood(
                GridSpace(bounds; periodic=true, metric),
-               a -> a.pos, CellQueryGridAgent, CellQueryGridAgent;
+               CellQueryGridAgent, CellQueryGridAgent;
                radius, cell_size=2, project=a -> a.pos,
            ), layout)
-        for metric in (Euclidean(), Manhattan(), Chebyshev())
+        for metric in (:euclidean, :manhattan, :chebyshev)
         for (suffix, radius, layout) in ((:zero, 0.0, :dense),
                                          (:subunit, 0.75, :sparse))
     ]
@@ -236,7 +285,7 @@ end
 
         for (; name, definition) in cell_query_small_grid_cases
             @testset "$name" begin
-                use_kd = name === :Euclidean_zero
+                use_kd = name === :euclidean_zero
                 neighborhoods = use_kd ? (name, :kd_zero) : name
                 seen = Set{AgentID}()
                 apply!(sim, T, T, []; neighborhoods) do state, id, sim
@@ -259,7 +308,7 @@ end
 
 const cell_query_adaptive_definition = GeometricNeighborhood(
     ContinuousSpace(((0.0, 514.0), (0.0, 512.0))),
-    cell_query_test_position, A, B;
+    A, B; position_func=cell_query_test_position,
     radius=2.0, cell_size=2.0, project=projection,
 )
 
@@ -380,7 +429,7 @@ function cell_query_manhattan_guard_fixture()
     corner = ntuple(_ -> typemin(Int8), 128)
     at_limit = SVector((corner..., Int8(-1)))
     over_limit = SVector((corner..., Int8(0)))
-    domain = GridSpace(bounds; metric=Manhattan())
+    domain = GridSpace(bounds; metric=:manhattan)
     domain, at_limit, over_limit
 end
 
@@ -396,9 +445,9 @@ end
     bounds = (domain.bounds[1:128]..., (Int8(0), Int8(60)),
               (Int8(-63), Int8(62)))
     pos = SVector((Tuple(at_limit)[1:128]..., Int8(0), Int8(-63)))
-    nonperiodic = GridSpace(bounds; metric=Manhattan())
+    nonperiodic = GridSpace(bounds; metric=:manhattan)
     mixed = GridSpace(bounds; periodic=ntuple(i -> i == 130, 130),
-                      metric=Manhattan())
+                      metric=:manhattan)
     @test_throws AssertionError Vahana._node_cell_check_distance(
         nonperiodic, pos,
     )

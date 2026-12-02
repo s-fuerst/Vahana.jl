@@ -17,7 +17,9 @@ Objective of the first usable version:
 - Six `geom_*` search functions, filters, projections, metrics and dimension-wise periodicity.
 - Spatial edge creation through regular transitions.
 - Spatial geometry helper functions.
-- Separate spatial geometry and position assignment: `posfunc` belongs to `GeometricNeighborhood`; multiple neighborhoods can use the same space with different position functions.
+- Separate spatial geometry and position assignment: `position_func` belongs to
+  `GeometricNeighborhood`; multiple neighborhoods can use the same space
+  with different position functions.
 
 **Not part of the first backend milestone:** node-local shared Cell List, selective communication, new geometric partitioners, cache or memory pool, standalone edge search path. The convenience function `connect_spatial_neighbors!` and the Graph neighbor API extension will follow separately.
 
@@ -102,7 +104,7 @@ Keep new imports local and traceable. `StaticArrays`, `MPI`, and `NearestNeighbo
 - Determine dimension solely from the number of bound pairs. Do not offer explicit coordinate type specification like `GridSpace{Int32}(...)`. The storage type of bounds does not determine the positional coordinate type. For helper functions, apply input-based typing rules from A4.
 - Check supported fixed integer/float types for position arguments in helper functions; do not automatically widen to arbitrary `Number` types.
 
-Work package A requires neither agent types nor position functions or neighborhood registration. Deriving coordinate type from a neighborhood's `posfunc` belongs exclusively to work package B.
+Work package A requires neither agent types nor position functions or neighborhood registration. Deriving coordinate type from a neighborhood's `position_func` belongs exclusively to work package B.
 
 ### A2. Numerics and Bounds
 
@@ -146,7 +148,7 @@ overflow safety. `geom_distance` returns `Float64` for `Euclidean` and in
 `Manhattan` and `Chebyshev` in `GridSpace`. `geom_isvalidposition` returns a
 `Bool` for well-formed positions and checks dimension and coordinate category
 with `@mayassert`. There is no explicit position coordinate type specification
-on the space. These rules do not require `posfunc`, do not depend on registered
+on the space. These rules do not require `position_func`, do not depend on registered
 neighborhoods, and do not modify the space object. Continue to check valid
 coordinate categories and representability; the explicitly intended grid
 rounding in `geom_move` remains unchanged.
@@ -161,12 +163,16 @@ For `geom_move` in GridSpace, compute the geometric intersection first, then rou
 
 ### B1. Definitions and Metadata
 
-- Create `GeometricNeighborhood` parametrically for space, `posfunc`, `neighbor_filter`, and projection. Agent types are stored in type vectors; radius, cell size, and weight are stored as `Float64`. The pure position function on the readable snapshot must support all involved Query and Neighbor types.
+- Create `GeometricNeighborhood` parametrically for space, `position_func`,
+  `neighbor_filter`, and projection. Agent types are stored in type vectors;
+  radius, cell size, and weight are stored as `Float64`. The pure position
+  function on the readable snapshot must support all involved Query and
+  Neighbor types. The `position_func` keyword defaults to `state -> state.pos`.
 - Support `weight`, `project_type`, and defaults according to the API design.
 - Define `GeometricRegistration` as a registration descriptor with `name`, `definition`, `backend`, `coordinate_type`, and `project_type`. Store backend configuration and derived type parameters alongside the functional definition.
 - Add a vector `geom_neighborhoods::Vector{GeometricRegistration}` for named neighborhoods in `ModelTypes`, similar to `params` and `globals`.
 - Spaces are not separately registered or managed in their own model list. The space is directly accessible via `definition.space`; a `space_index` is omitted.
-- The same space may be referenced by multiple neighborhoods with different `posfunc`s, for example, housing and workplace positions of the same person. Position mapping and derived coordinate type remain neighborhood-specific; different valid coordinate types are allowed.
+- The same space may be referenced by multiple neighborhoods with different `position_func` callbacks, for example, housing and workplace positions of the same person. Position mapping and derived coordinate type remain neighborhood-specific; different valid coordinate types are allowed.
 
 ### B2. Registration Functions
 
@@ -179,7 +185,7 @@ The second form returns a function for the pipeline like other `register_*` func
 
 Registration checks unique names and ensures all specified agent types are already registered in `ModelTypes`. Mortality and agent hints are stored there, not re-registered in the neighborhood.
 
-**Position and Coordinate Type Derivation:** For each involved Query and Neighbor type, determine the concrete return type of `posfunc` via compiler inference. Use the element type and check with `@mayassert` that all axes have the same type for tuples. Check the coordinate type per agent type against the allowed space category and only promote between agent types to a common concrete type. This is stored in registration metadata; the shared space object remains unchanged. No example agents are needed for this.
+**Position and Coordinate Type Derivation:** For each involved Query and Neighbor type, determine the concrete return type of `position_func` via compiler inference. Use the element type and check with `@mayassert` that all axes have the same type for tuples. Check the coordinate type per agent type against the allowed space category and only promote between agent types to a common concrete type. This is stored in registration metadata; the shared space object remains unchanged. No example agents are needed for this.
 
 **Conscious lightweight input validation:** Matching position form and dimension, a boolean neighbor filter, finite non-negative radius, and equally valid weight as well as sensible backend parameters are prerequisites for usage. The registration does not check these specifically. Separate negative tests for these cases are not a requirement for B. The rules for the spatial helper functions from package A remain unchanged.
 
@@ -225,9 +231,9 @@ Signatures and responsibilities are defined in the [internal backend contract of
 
 ### D1. Collect local neighbor data
 
-Before transitions, for each selected neighborhood, read live local neighbors from the read buffers (`read.state` and `read.died`). Filter them via `neighbor_filter` and collect per neighbor position (`posfunc`), existing agent ID, and projection. For this, reuse the local collection kernel from `ConnectSpatial.jl` as a shared helper `geom_collect_local_neighbors(sim, registration)`. `geom_prepare!(sim, runtime)` calls it and handles the MPI replication from D2; the helper itself does not communicate.
+Before transitions, for each selected neighborhood, read live local neighbors from the read buffers (`read.state` and `read.died`). Filter them via `neighbor_filter` and collect per neighbor position (`position_func`), existing agent ID, and projection. For this, reuse the local collection kernel from `ConnectSpatial.jl` as a shared helper `geom_collect_local_neighbors(sim, registration)`. `geom_prepare!(sim, runtime)` calls it and handles the MPI replication from D2; the helper itself does not communicate.
 
-The search uses the ID of the currently executing agent and determines the search position with `posfunc` from its read state. The query type is checked with `@mayassert`. Whether to search is decided by the model transition; a separate query buffer is not needed.
+The search uses the ID of the currently executing agent and determines the search position with `position_func` from its read state. The query type is checked with `@mayassert`. Whether to search is decided by the model transition; a separate query buffer is not needed.
 
 For `:Independent`, the own new state is written only after the callback. A neighborhood where the same `:Independent` type both searches and appears as neighbor is already rejected at registration.
 
@@ -420,7 +426,7 @@ Shared test models defined at the top level like in `test/core.jl` and `test/spa
 
 - Single and multiple query/neighbor types, different position fields.
 - Same type in multiple spaces and multiple neighborhoods.
-- Two neighborhoods with the same space but different `posfunc` (apartment/workplace): independent search results, position snapshots and type derivation; registration does not modify the shared space object. Also test differing allowed coordinate types for a common space.
+- Two neighborhoods with the same space but different `position_func` callbacks (apartment/workplace): independent search results, position snapshots and type derivation; registration does not modify the shared space object. Also test differing allowed coordinate types for a common space.
 - Automatically inferred NamedTuple projection and explicit type specification as an alternative to inference.
 - Without explicit specification: common concrete projection type across multiple neighbor types; when types differ, registration refers to `project_type`.
 - Null-byte projection and narrow position storage types.

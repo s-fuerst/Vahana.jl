@@ -8,7 +8,7 @@ patch. The public API below is the current proposal unless noted otherwise.
 `RandomNeighborhood` describes a sample of agents, not a spatial index or a
 set of stored edges. A sample is prepared once per calling agent, neighborhood,
 and `apply!` invocation. Repeated lookups in the same transition see the same
-sample. There is no `space`, `posfunc`, or `query_types` configuration.
+sample. There is no `space`, `position_func`, or `query_types` configuration.
 
 The definition takes a single candidate type or a collection of types, and
 stores the following fields in this order:

@@ -19,7 +19,6 @@ end
 
 struct Neighbor end
 
-spatial_test_position(agent) = agent.pos
 spatial_test_adult(agent) = agent.age >= 18
 
 const spatial_test_grid_zero = GridSpace([(0, 4), (0, 5)]; periodic=true)
@@ -37,7 +36,7 @@ const spatial_test_cube_periodic =
 function spatial_test_neighborhood(space, query_type, neighbor_type, radius;
                                    neighbor_filter=nothing)
     GeometricNeighborhood(
-        space, spatial_test_position, query_type, neighbor_type;
+        space, query_type, neighbor_type;
         radius, neighbor_filter,
     )
 end
@@ -48,7 +47,7 @@ spatial_test_value(::AgentWithPosTo) = -1.0
 function spatial_test_mixed_neighborhood(neighbor_filter)
     types = [AgentWithPosFrom, AgentWithPosTo]
     GeometricNeighborhood(
-        spatial_test_grid, spatial_test_position, types, types;
+        spatial_test_grid, types, types;
         radius=1.0, project=spatial_test_value, neighbor_filter,
     )
 end

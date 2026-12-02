@@ -35,7 +35,7 @@ const multinode_cell_model = let
     for (name, layout, empty_snapshot) in multinode_cell_cases
         filter = empty_snapshot ? (_ -> false) : nothing
         definition = GeometricNeighborhood(
-            multinode_cell_space, a -> a.pos, Q, B;
+            multinode_cell_space, Q, B;
             radius=1, cell_size=1, neighbor_filter=filter, project=b -> b.pos,
         )
         register_geom_neighborhood!(

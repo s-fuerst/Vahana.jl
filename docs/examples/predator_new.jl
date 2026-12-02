@@ -21,14 +21,6 @@ It allows you to define a spatial grid, associate agents with specific
 locations, and implement interactions based on spatial proximity, all
 while leveraging Vahana's efficient graph-based computations.
 
-For the understanding of how Vahana handles spatial information and
-rasters, you may find it helpful to watch also the [corresponding
-section of the Vahana.jl Juliacon
-video](https://youtu.be/-318ec-kCBM?si=YNnWLrb-_7RPSEPB&t=1198). The
-video provides a visual explanation of how rasters are implemented
-within Vahana's graph-based framework and demonstrates some key
-concepts that we'll be applying in this tutorial.
-
 In this tutorial, we'll implement a predator-prey model with spatial
 components, showcasing how Vahana's raster functionality can be used
 to create a spatially-explicit ecological simulation.
@@ -54,12 +46,12 @@ detect_stateless(true) #hide
 
 struct Predator
     energy::Int64
-    pos::CartesianIndex{2}
+    pos::NTuple{2, Int64}
 end
 
 struct Prey
     energy::Int64
-    pos::CartesianIndex{2}
+    pos::NTuple{2, Int64}
 end
 
 #=
@@ -80,7 +72,7 @@ in the function arguments.
 # consequently function as nodes within the graph structure.
 
 struct Cell
-    pos::CartesianIndex{2}
+    pos::NTuple{2, Int64}
     countdown::Int64
 end
 
@@ -97,7 +89,7 @@ prey and predators based on the type of the edges.
 
 =#
 
-struct Position{T} end
+# struct Position{T} end
 
 #=
 
@@ -108,7 +100,7 @@ cell in the visible area contains food.
 
 =#
 
-struct View{T} end
+# struct View{T} end
 
 # VisiblePrey edges represent connections from prey to
 # predator. Currently, all edge types link animals to cells, and without
@@ -119,7 +111,7 @@ struct View{T} end
 # and consequently within the view of a predator via the View{Predator}
 # edges.
 
-struct VisiblePrey end
+# struct VisiblePrey end
 
 # The last two edge types are messages to inform the agents that they
 # must die or find something to eat.
@@ -127,6 +119,10 @@ struct VisiblePrey end
 struct Die end
 
 struct Eat end
+
+struct PredatorOnCell end
+
+struct PreyOnCell end
 
 # # Params and Globals
 
@@ -167,19 +163,37 @@ end;
 # ## Create the Simulation
 
 # We have now defined all the Julia structs needed to create the model
-# and a simulation.  
+# and a simulation.
+
+space = GridSpace(((1, params.raster_size[1]), (1, params.raster_size[2]));
+                  periodic = true,
+                  metric = :manhattan)
+
+prey_search = GeometricNeighborhood(
+    space,
+    Predator,
+    Prey;
+    project = prey -> prey.pos
+)
+
+grass_search = GeometricNeighborhood(
+    space,
+    Prey,
+    Cell;
+    project = prey -> prey.pos,
+    neighbor_filter = cell -> cell.countdown == 0
+)
 
 const ppmodel = ModelTypes() |>
     register_agenttype!(Predator) |>
     register_agenttype!(Prey) |>
     register_agenttype!(Cell) |>
-    register_edgetype!(Position{Predator}) |>
-    register_edgetype!(Position{Prey}) |>
-    register_edgetype!(View{Predator}) |>
-    register_edgetype!(View{Prey}) |>
-    register_edgetype!(VisiblePrey) |> 
     register_edgetype!(Die) |>
     register_edgetype!(Eat) |>
+    register_edgetype!(PredatorOnCell) |>
+    register_edgetype!(PreyOnCell) |>
+    register_geom_neighborhood!(:prey, prey_search) |>
+    register_geom_neighborhood!(:grass, grass_search) |>
     create_model("Predator Prey")
 
 ppsim = create_simulation(ppmodel, params, PPGlobals())
@@ -190,7 +204,7 @@ ppsim = create_simulation(ppmodel, params, PPGlobals())
 # constructor function for the cells. There is a 50% probability that a cell
 # contains food (and in this case `countdown` is 0).
 
-init_cell(pos::CartesianIndex) =
+init_cell(pos) =
     Cell(pos, rand() < 0.5 ? 0 : rand(1:param(ppsim, :restart)))
 
 add_raster!(ppsim, :raster, param(ppsim, :raster_size), init_cell);
@@ -202,11 +216,11 @@ add_raster!(ppsim, :raster, param(ppsim, :raster_size), init_cell);
 # established from those cells to and from the animal, as well as to the
 # cell itself.
 
-function move!(sim, id, newpos, Species)
-    move_to!(sim, :raster, id, newpos, nothing, Position{Species}())
-    move_to!(sim, :raster, id, newpos, View{Species}(), View{Species}();
-             distance = 1, metric = :manhattan)
-end;
+# function move!(sim, id, newpos, Species)
+#     move_to!(sim, :raster, id, newpos, nothing, Position{Species}())
+#     move_to!(sim, :raster, id, newpos, View{Species}(), View{Species}();
+#              distance = 1, metric = :manhattan)
+# end;
 
 # The add_animals function is a generic initializer for both predators and
 # prey, taking species-specific parameters and the species type as
@@ -215,17 +229,17 @@ end;
 # defined range, then adds them to the simulation and places them on
 # the raster using the move! function.
 
-function add_animals(params, Species)
+function add_animals(params, Species, EdgeType)
     energyrange = 1:(2*params.gain_from_food)
     foreach(1:params.init_population) do _
         pos = random_pos(ppsim, :raster)
         id = add_agent!(ppsim, Species(rand(energyrange), pos))
-        move!(ppsim, id, pos, Species)
+        move_to!(ppsim, :raster, id, pos, nothing, EdgeType())
     end
 end
 
-add_animals(param(ppsim, :prey), Prey)
-add_animals(param(ppsim, :predator), Predator)
+add_animals(param(ppsim, :prey), Prey, PreyOnCell)
+add_animals(param(ppsim, :predator), Predator, PredatorOnCell)
 
 # At the end of the initialization phase we have to call finish_init!
 
@@ -249,15 +263,15 @@ finish_init!(ppsim)
 # optimizes performance by avoiding unnecessary data access and allows
 # the function to operate solely on the graph structure of the simulation.
 
-function find_prey(_::Val{Cell}, id, sim)
-    if has_edge(sim, id, Position{Prey}) && has_edge(sim, id, View{Predator})
-        for preyid in neighborids(sim, id, Position{Prey})
-            for predid in neighborids(sim, id, View{Predator})
-                add_edge!(sim, preyid, predid, VisiblePrey())
-            end
-        end
-    end
-end;
+# function find_prey(_::Val{Cell}, id, sim)
+#     if has_edge(sim, id, Position{Prey}) && has_edge(sim, id, View{Predator})
+#         for preyid in neighborids(sim, id, Position{Prey})
+#             for predid in neighborids(sim, id, View{Predator})
+#                 add_edge!(sim, preyid, predid, VisiblePrey())
+#             end
+#         end
+#     end
+# end;
 
 # If a predator has enough energy left to move and there is a prey in the
 # predator's field of view, a random prey is selected and its position
@@ -267,23 +281,6 @@ end;
 # If there is not enough energy left, the transition function returns `nothing`,
 # which means that the predator dies and is no longer part of the graph.
 
-function move(state::Predator, id, sim)
-    e = state.energy - param(sim, :predator).loss_per_turn
-    if e > 0
-        ## we need to access the pos of the prey which is part of it's state
-        prey = neighborstates(sim, id, VisiblePrey, Prey)
-        newpos = if isnothing(prey)
-            nextcellid = rand(neighborids(sim, id, View{Predator}))
-            agentstate(sim, nextcellid, Cell).pos
-        else
-            rand(prey).pos
-        end
-        move!(sim, id, newpos, Predator)
-        Predator(e, newpos)
-    else
-        nothing
-    end
-end;
 
 # The movement logic for prey differs from that of predators in terms of
 # their target. While predators seek cells containing prey, prey agents
@@ -293,24 +290,53 @@ end;
 # cell. Specifically, grass is considered available for consumption when a
 # cell's countdown value equals 0.
 
-function move(state::Prey, id, sim) 
-    e = state.energy - param(sim, :prey).loss_per_turn
+
+function move_imp(state, id, sim, params, geom, EdgeType) 
+    e = state.energy - params.loss_per_turn
     if e > 0
-        withgrass = filter(neighborids(sim, id, View{Prey})) do id
-            agentstate(sim, id, Cell).countdown == 0
-        end
-        nextcellid = if length(withgrass) == 0
-            rand(neighborids(sim, id, View{Prey}))
+        cells = geom_neighborstates(sim, id, geom)
+        newpos = if isempty(cells)
+            move_vec = rand([       (-1,0), 
+                             (0,-1), (0,0), (0,1),
+                                     (1,0)])
+            Tuple(geom_move(space, state.pos, move_vec))
         else
-            rand(withgrass)
+            rand(cells)
         end
-        newpos = agentstate(sim, nextcellid, Cell).pos
-        move!(sim, id, newpos, Prey)
-        Prey(e, newpos)
+        add_edge!(sim, id, cellid(sim, :raster, newpos), EdgeType())
+        typeof(state)(e, newpos)
     else
         nothing
     end
 end;
+
+
+function move(state::Predator, id, sim)
+    move_imp(state, id, sim, param(sim, :predator), :prey, PredatorOnCell)
+end;
+
+function move(state::Prey, id, sim)
+    move_imp(state, id, sim, param(sim, :prey), :grass, PreyOnCell)
+end;
+
+# function move(state::Prey, id, sim) 
+#     e = state.energy - param(sim, :prey).loss_per_turn
+#     if e > 0
+#         cells = geom_neighborstates(sim, id, :grass)
+#         newpos = if isempty(cells)
+#             move_vec = rand([       (-1,0), 
+#                              (0,-1), (0,0), (0,1),
+#                                      (1,0)])
+#             geom_move(space, state.pos, move_vec)
+#         else
+#             rand(cells)
+#         end
+#         add_edge!(sim, id, cellid(sim, :raster, newpos), PreyOnCell())
+#         Prey(e, newpos)
+#     else
+#         nothing
+#     end
+# end;
 
 # If a cell has no grass and the countdown field is therefore > 0, the
 # countdown is decreased by 1.
@@ -331,8 +357,8 @@ end;
 # surviving prey, simulating grazing behavior.
 
 function try_eat(state::Cell, id, sim)
-    predators = neighborids(sim, id, Position{Predator})
-    prey = neighborids(sim, id, Position{Prey})
+    predators = neighborids(sim, id, PredatorOnCell)
+    prey = neighborids(sim, id, PreyOnCell)
 
     ## first the predators eat the prey, in case that both are on the cell
     if ! isnothing(predators) && ! isnothing(prey)
@@ -356,6 +382,8 @@ function try_eat(state::Cell, id, sim)
     end
 end;
 
+###
+
 # The reproduction mechanism for both predators and prey follows a similar
 # pattern, allowing us to define a generic function applicable to both
 # species. This function first determines if the animal found something to eat
@@ -369,7 +397,7 @@ end;
 # via the add_agent call, inheriting half of its parent's energy, and is
 # positioned at the same location as its parent using the move! function.
 
-function try_reproduce_imp(state, id, sim, species_params, Species)
+function try_reproduce_imp(state, id, sim, species_params, Species, EdgeType)
     if has_edge(sim, id, Eat)
         state = Species(state.energy + species_params.gain_from_food, state.pos)
     end
@@ -377,8 +405,8 @@ function try_reproduce_imp(state, id, sim, species_params, Species)
         rand() * 100 < species_params.repro_prob
 
         energy_offspring = Int64(round(state.energy / 2))
-        newid = add_agent!(sim, Species(energy_offspring, state.pos))
-        move!(sim, newid, state.pos, Species)
+        id = add_agent!(sim, Species(energy_offspring, state.pos))
+        move_to!(sim, :raster, id, state.pos, nothing, EdgeType())
         Species(state.energy - energy_offspring, state.pos)
     else
         state
@@ -389,7 +417,8 @@ end;
 # arguments.
 
 try_reproduce(state::Predator, id, sim) =
-    try_reproduce_imp(state, id, sim, param(sim, :predator), Predator)
+    try_reproduce_imp(state, id, sim, param(sim, :predator), Predator,
+                    PredatorOnCell)
 
 # The prey animal needs an extra step because it might have been eaten
 # by a predator. So, we check if there is a `Die` edge leading to the
@@ -401,7 +430,7 @@ function try_reproduce(state::Prey, id, sim)
     if has_edge(sim, id, Die)
         return nothing
     end
-    try_reproduce_imp(state, id, sim, param(sim, :prey), Prey)
+    try_reproduce_imp(state, id, sim, param(sim, :prey), Prey, PreyOnCell)
 end;
 
 # We update the global values and use the `mapreduce` method to count
@@ -435,40 +464,29 @@ update_globals(ppsim);
 # position of the potential offspring.
 
 function step!(sim)
-    apply!(sim, move,
-           [ Prey ],
-           [ Prey, View{Prey}, Cell ],
-           [ Prey, View{Prey}, Position{Prey} ])
+    apply!(sim, move, Prey, Prey, [ Prey, PreyOnCell ];
+           neighborhoods = :grass)
 
-    apply!(sim, find_prey,
-           [ Cell ],
-           [ Position{Prey}, View{Predator} ],
-           [ VisiblePrey ])
-    
-    apply!(sim, move,
-           [ Predator ],
-           [ Predator, View{Predator}, Cell, Prey, VisiblePrey ],
-           [ Predator, View{Predator}, Position{Predator} ])
+    apply!(sim, move, Predator, Predator, [ Predator, PredatorOnCell ];
+           neighborhoods = :prey)
 
     apply!(sim, grow_food, Cell, Cell, Cell)
     
     apply!(sim, try_eat,
-           [ Cell ],
-           [ Cell, Position{Predator}, Position{Prey} ],
+           Cell,
+           [ Cell, PreyOnCell, PredatorOnCell ],
            [ Cell, Die, Eat ])
 
     apply!(sim, try_reproduce,
            [ Predator, Prey ],
            [ Predator, Prey, Die, Eat ],
-           [ Predator, Prey, Position{Predator}, Position{Prey},
-             View{Predator}, View{Prey} ];
-           add_existing = [ Position{Predator}, Position{Prey},
-                            View{Predator}, View{Prey} ])
+           [ Predator, Prey, PredatorOnCell, PreyOnCell ];
+           add_existing = [ PredatorOnCell, PreyOnCell ])
 
     update_globals(sim)
 end;
 
-# Now we can run the simulation 
+Now we can run the simulation 
 
 for _ in 1:400 step!(ppsim) end
 
@@ -504,15 +522,15 @@ end;
 
 # #### Predators Positions
 
-calc_raster(ppsim, :raster, Int64, [ Position{Predator} ]) do id
-    num_edges(ppsim, id, Position{Predator})
+calc_raster(ppsim, :raster, Int64, [ PredatorOnCell ]) do id
+    num_edges(ppsim, id, PredatorOnCell)
 end |> heatmap |> add_colorbar
 
 
 # #### Prey Positions 
 
-calc_raster(ppsim, :raster, Int64, [ Position{Prey} ]) do id
-    num_edges(ppsim, id, Position{Prey})
+calc_raster(ppsim, :raster, Int64, [ PreyOnCell ]) do id
+    num_edges(ppsim, id, PreyOnCell)
 end |> heatmap |> add_colorbar
 
 # #### Cells that contains food

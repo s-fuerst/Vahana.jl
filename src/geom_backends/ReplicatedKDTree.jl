@@ -1,11 +1,32 @@
 export ReplicatedKDTree
 
+"""
+    ReplicatedKDTree(; leafsize=25, reorder=true)
+
+Configure a geometric neighborhood backend that replicates its search data
+on every MPI rank and indexes it with a KD-tree from NearestNeighbors.jl.
+
+`leafsize` sets the maximum leaf size and must be positive. `reorder`
+controls whether the KD-tree reorders its data. The backend supports
+Euclidean, Manhattan, and Chebyshev metrics.
+
+Coordinates are converted to `Float64` for the index. Rounding, especially
+for large integers or points near the radius boundary, can make query
+results differ from calculations in the original coordinate type.
+
+# See also
+[`register_geom_neighborhood!`](@ref), [`NodeSharedCellList`](@ref).
+"""
 Base.@kwdef struct ReplicatedKDTree <: GeometricBackend
     leafsize::Int = 25
     reorder::Bool = true
 end
 
 import NearestNeighbors
+
+_kd_metric(::Euclidean) = NearestNeighbors.Euclidean()
+_kd_metric(::Manhattan) = NearestNeighbors.Cityblock()
+_kd_metric(::Chebyshev) = NearestNeighbors.Chebyshev()
 
 struct KDBatch{T,K}
     ids::Vector{AgentID}
@@ -27,11 +48,6 @@ function geom_validate_backend(
     if registration.backend.leafsize < 1
         throw(ArgumentError("ReplicatedKDTree requires a positive leafsize."))
     end
-    if !(registration.definition.space.metric isa Euclidean)
-        throw(ArgumentError(
-            "ReplicatedKDTree supports only the Euclidean metric.",
-        ))
-    end
     if !isbitstype(registration.project_type)
         throw(ArgumentError(
             "ReplicatedKDTree requires a bits-type projection for " *
@@ -46,9 +62,10 @@ function geom_prepared_type(
 ) where {D}
     N = length(registration.definition.space.bounds)
     W = SVector{N,Float64}
-    K = NearestNeighbors.KDTree{W,NearestNeighbors.Euclidean,Float64,W}
+    M = typeof(_kd_metric(registration.definition.space.metric))
+    K = NearestNeighbors.KDTree{W,M,Float64,W}
     P = if any(registration.definition.space.periodic)
-        NearestNeighbors.PeriodicTree{W,NearestNeighbors.Euclidean,K,N,Float64}
+        NearestNeighbors.PeriodicTree{W,M,K,N,Float64}
     else
         K
     end
@@ -122,7 +139,7 @@ function _kd_prepare_batch(
         _inst_phase(sim, :spatial_kdtree, agent_type) do
             points = _kd_points(space, positions)
             kd = NearestNeighbors.KDTree(
-                points, NearestNeighbors.Euclidean();
+                points, _kd_metric(space.metric);
                 leafsize=registration.backend.leafsize,
                 reorder=registration.backend.reorder,
             )

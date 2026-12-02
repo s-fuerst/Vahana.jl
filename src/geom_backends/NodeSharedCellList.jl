@@ -334,14 +334,14 @@ function _node_cell_collect_local(
     base_id = agent_id(typeid(sim, T), AgentNr(0))
     filter = definition.neighbor_filter
     project = definition.project
-    posfunc = definition.posfunc
+    position_func = definition.position_func
 
     cells = Dict{UInt64,Vector{R}}()
     if has_hint(sim, T, :Immortal, :Agent)
         for i in eachindex(read.state)
             state = read.state[i]
             if filter === nothing || filter(state)
-                position = posfunc(state)
+                position = position_func(state)
                 push!(
                     get!(Vector{R}, cells, _cell_key(geometry, position)),
                     _node_cell_record(R, position, base_id + i, project(state)),
@@ -353,7 +353,7 @@ function _node_cell_collect_local(
             if !read.died[i]
                 state = read.state[i]
                 if filter === nothing || filter(state)
-                    position = posfunc(state)
+                    position = position_func(state)
                     push!(
                         get!(Vector{R}, cells, _cell_key(geometry, position)),
                         _node_cell_record(

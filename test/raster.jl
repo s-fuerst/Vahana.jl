@@ -1,4 +1,5 @@
 import Vahana: @onrankof, disable_transition_checks
+using StaticArrays: SVector
 
 struct GridA 
     pos::Tuple{Int64, Int64}
@@ -393,7 +394,14 @@ end
     p2 = add_agent!(sim, MovingAgent(1))
     p3 = add_agent!(sim, MovingAgent(1))
 
-    move_to!(sim, :raster, p1, (4,4), OnPosition(), nothing;
+    @test cellid(sim, :raster, SVector(4, 4)) ==
+          cellid(sim, :raster, CartesianIndex(4, 4))
+    @test cellid(sim, :raster, SVector(4, 4)) ==
+          cellid(sim, :raster, (4, 4))
+    @test_throws BoundsError cellid(sim, :raster, SVector(11, 4))
+    @test_throws MethodError cellid(sim, :raster, SVector(4.0, 4.0))
+
+    move_to!(sim, :raster, p1, SVector(4, 4), OnPosition(), nothing;
              distance = 2)
     move_to!(sim, :raster, p2, (4,4), OnPosition(), nothing;
              distance = 2, metric = :manhattan)

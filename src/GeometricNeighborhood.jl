@@ -1,5 +1,43 @@
 export GeometricNeighborhood
 
+"""
+    GeometricNeighborhood(
+        space, query_types, neighbor_types;
+        position_func=state -> state.pos, neighbor_filter=nothing,
+        radius=1, cell_size=nothing, project=identity,
+        project_type=nothing, weight=1.0,
+    )
+
+Define a geometric neighborhood in `space`.
+
+`query_types` specifies which agent types may query the neighborhood;
+`neighbor_types` specifies which agent types may appear as neighbors. Each
+may be a single agent type or a vector of agent types.
+
+The optional `position_func` maps an agent state to its position and
+defaults to `state -> state.pos`. The optional `neighbor_filter` selects
+eligible neighbor states. By default, no filter is applied.
+
+The `radius` specifies the maximum distance for including a neighbor and
+defaults to `1`. Agents at exactly this distance are included, but the
+querying agent itself is excluded.
+
+The optional `project` function maps an eligible neighbor state to the
+value returned by a query. It defaults to `identity`. If a common concrete
+projection result type cannot be inferred, it can be specified with
+`project_type`.
+
+The optional `cell_size` sets the target cell width for cell-based search.
+By default, it is set to `radius`, or to `1` for a zero-radius grid
+neighborhood. The optional `weight` sets a relative partitioning weight
+and does not change query results. It defaults to `1.0`.
+
+Register the definition with [`register_geom_neighborhood!`](@ref) before
+creating the model.
+
+See also [`GridSpace`](@ref), [`ContinuousSpace`](@ref),
+[`ReplicatedKDTree`](@ref) and [`NodeSharedCellList`](@ref).
+"""
 struct GeometricNeighborhood{
     S<:GeometricSpace,
     F<:Function,
@@ -9,7 +47,7 @@ struct GeometricNeighborhood{
     # Coordinate bounds, periodicity, and distance metric.
     space::S
     # Maps a readable agent state to its position.
-    posfunc::F
+    position_func::F
     # Agent types allowed to query this neighborhood.
     query_types::Vector{DataType}
     # Agent types eligible to appear as neighbors.
@@ -77,9 +115,9 @@ end
 
 function GeometricNeighborhood(
     space::GeometricSpace,
-    posfunc::Function,
     query_types,
     neighbor_types;
+    position_func::Function=state -> state.pos,
     neighbor_filter::Union{Nothing,Function}=nothing,
     radius::Real=1,
     cell_size::Union{Nothing,Real}=nothing,
@@ -106,7 +144,7 @@ function GeometricNeighborhood(
 
     GeometricNeighborhood(
         space,
-        posfunc,
+        position_func,
         query_types,
         neighbor_types,
         neighbor_filter,

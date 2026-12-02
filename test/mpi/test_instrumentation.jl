@@ -337,7 +337,7 @@ end
 
     # 8) A selected spatial neighborhood is rebuilt on every apply! call.
     spatial = GeometricNeighborhood(
-        GridSpace([(0, 101)]), a -> (a.x,), A2, A1,
+        GridSpace([(0, 101)]), A2, A1; position_func=a -> (a.x,),
     )
     model4 = ModelTypes() |>
         register_agenttype!(A1) |>
@@ -433,7 +433,7 @@ end
 
 @testset "NodeSharedCellList aggregate build events" begin
     spatial = GeometricNeighborhood(
-        GridSpace([(0, 100_000)]), a -> (a.x,), A2, A1,
+        GridSpace([(0, 100_000)]), A2, A1; position_func=a -> (a.x,),
     )
     types = register_agenttype!(ModelTypes(), A1)
     register_agenttype!(types, A2)
