@@ -1,6 +1,7 @@
 module Vahana
 
 using MPI, Metis, Requires
+import Random
 
 export enable_asserts, suppress_warnings, detect_stateless
 export set_hdf5_path, set_log_path
@@ -180,6 +181,8 @@ include("GeometricMethods.jl")
 include("geom_backends/ReplicatedKDTree.jl")
 include("geom_backends/NodeSharedCellList.jl")
 
+include("RandomNeighborhood.jl")
+include("RandomMethods.jl")
 include("ModelTypes.jl")
 
 include("HDF5.jl")

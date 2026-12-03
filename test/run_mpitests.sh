@@ -35,6 +35,11 @@ echo "======================"
 mpiexecjl -n 4 julia --project mpi/test_geometric_neighborhood.jl
 
 echo
+echo "Random Neighborhood"
+echo "==================="
+mpiexecjl -n 3 julia --project mpi/test_random_neighborhood.jl
+
+echo
 echo "Spatial Neighbors"
 echo "================="
 mpiexecjl -n 4 julia --project mpi/test_spatial_neighbors.jl 

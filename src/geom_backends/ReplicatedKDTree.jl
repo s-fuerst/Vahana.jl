@@ -14,6 +14,9 @@ Coordinates are converted to `Float64` for the index. Rounding, especially
 for large integers or points near the radius boundary, can make query
 results differ from calculations in the original coordinate type.
 
+For a zero-byte projection type, only `geom_neighborids` and
+`geom_neighborids_iter` are supported.
+
 # See also
 [`register_geom_neighborhood!`](@ref), [`NodeSharedCellList`](@ref).
 """
@@ -251,19 +254,28 @@ _kd_batches(batch::KDBatch) = (batch,)
 _kd_batches(batches::Vector{<:KDBatch}) = batches
 
 _kd_result_type(::ReplicatedKDPrepared, ::Val{:id}) = AgentID
-_kd_result_type(::ReplicatedKDPrepared{T}, ::Val{:projection}) where {T} = T
-_kd_result_type(::ReplicatedKDPrepared{T}, ::Val{:pair}) where {T} =
-    Tuple{AgentID,T}
+
+function _kd_result_type(
+    ::ReplicatedKDPrepared{T}, mode::Union{Val{:projection},Val{:pair}},
+) where {T}
+    if sizeof(T) == 0
+        throw(ArgumentError(
+            "KD-tree queries with a zero-byte projection support only " *
+            "geom_neighborids and geom_neighborids_iter.",
+        ))
+    end
+    mode isa Val{:projection} ? T : Tuple{AgentID,T}
+end
 
 function geom_results(runtime::ReplicatedKDRuntime, id, position, mode)
     definition = runtime.registration.definition
-    point = _kd_point(definition.space, position)
     prepared = runtime.prepared
+    T = _kd_result_type(prepared, mode)
+    point = _kd_point(definition.space, position)
     batches = _kd_batches(prepared.neighbors)
     indices = map(batches) do batch
         _kd_batch_hits(batch, id, point, definition.radius)
     end
-    T = _kd_result_type(prepared, mode)
     KDResultIterator{T}(batches, indices, mode)
 end
 

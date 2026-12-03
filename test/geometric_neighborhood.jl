@@ -1099,4 +1099,53 @@ end
     end
 end
 
+struct EmptyGeomProjection end
+
+const geom_zero_projection_model = let
+    types = geom_test_types()
+    for (name, project, backend) in (
+        (:kd_nothing, _ -> nothing, ReplicatedKDTree()),
+        (:cell_nothing, _ -> nothing, NodeSharedCellList()),
+        (:kd_empty, _ -> EmptyGeomProjection(), ReplicatedKDTree()),
+        (:cell_empty, _ -> EmptyGeomProjection(), NodeSharedCellList()),
+    )
+        definition = GeometricNeighborhood(space, A, A; project)
+        register_geom_neighborhood!(types, name, definition; backend)
+    end
+    create_model(types, "GeomZeroProjectionModel")
+end
+
+@testset "Zero-byte projection query modes across backends" begin
+    if mpi.size == 1
+        sim = create_simulation(geom_zero_projection_model)
+        near = A(SVector(1f0, 1f0))
+        far = A(SVector(8f0, 8f0))
+        near_ids = (add_agent!(sim, near), add_agent!(sim, near))
+        far_id = add_agent!(sim, far)
+        finish_init!(sim; distribute=false)
+
+        for name in (:kd_nothing, :cell_nothing, :kd_empty, :cell_empty)
+            seen = Set{AgentID}()
+            apply!(sim, A, A, []; neighborhoods=name) do _, id, sim
+                push!(seen, id)
+                expected = id in near_ids ? filter(!=(id), near_ids) : ()
+                ids = geom_neighborids(sim, id, name)
+                iter = geom_neighborids_iter(sim, id, name)
+                @test eltype(iter) === AgentID
+                @test ids == collect(iter) == AgentID[expected...]
+
+                for f in (
+                    geom_neighborstates, geom_neighborstates_iter,
+                    geom_neighbors, geom_neighbors_iter,
+                )
+                    @test_throws ArgumentError f(sim, id, name)
+                end
+                nothing
+            end
+            @test seen == Set((near_ids..., far_id))
+        end
+        finish_simulation!(sim)
+    end
+end
+
 include("geometric_query_regressions.jl")

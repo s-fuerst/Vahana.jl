@@ -35,6 +35,7 @@ include("raster.jl")
 include("geometric_space.jl")
 include("geometric_cell_geometry.jl")
 include("geometric_neighborhood.jl")
+include("random_neighborhood.jl")
 include("spatial_neighbors.jl")
 
 include("graphs.jl")

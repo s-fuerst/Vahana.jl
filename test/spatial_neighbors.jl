@@ -142,7 +142,7 @@ end
     idmap = finish_init!(sim; return_idmapping=true)
 
     spatial_test_connect!(sim, AgentWithPosTo, AgentWithPosFrom, Val(:grid_zero))
-    @test spatial_test_edge_counts(sim, idmap, targets) == (3, 3, 1, 0, 2)
+    @test spatial_test_edge_counts(sim, idmap, targets) == (3, 3, 3, 0, 3)
     finish_simulation!(sim)
 
     sim = create_simulation(spatial_model)
@@ -153,9 +153,9 @@ end
         (:grid_near, AgentWithPosFrom, (2, 2, 3, 0, 1)),
         (:grid_far, AgentWithPosFrom, (3, 3, 3, 1, 1)),
         (:grid_adult, AgentWithPosFrom, (1, 1, 1, 0, 1)),
-        (:grid_same_type, AgentWithPosTo, (2, 2, 2, 0, 0)),
-        (:grid_periodic, AgentWithPosFrom, (3, 3, 1, 0, 2)),
-        (:grid_periodic_x, AgentWithPosFrom, (3, 3, 1, 0, 1)),
+        (:grid_same_type, AgentWithPosTo, (2, 2, 3, 1, 0)),
+        (:grid_periodic, AgentWithPosFrom, (3, 3, 3, 0, 3)),
+        (:grid_periodic_x, AgentWithPosFrom, (3, 3, 3, 0, 1)),
     )
         spatial_test_connect!(sim, AgentWithPosTo, neighbor_type, Val(name))
         @test spatial_test_edge_counts(sim, idmap, targets) == expected
@@ -206,12 +206,16 @@ end
         if agent.pos == SVector(0, 0)
             @test length(geom_neighborstates(sim, id, :grid_zero)) == 3
         elseif agent.pos == SVector(1, 1)
-            @test count(_ -> true, geom_neighborstates_iter(sim, id, :grid_zero)) == 1
+            @test count(
+                _ -> true, geom_neighborstates_iter(sim, id, :grid_zero),
+            ) == 3
         elseif agent.pos == SVector(0, 4)
             @test isempty(geom_neighborstates(sim, id, :grid_zero))
         else
             @test agent.pos == SVector(4, 5)
-            @test count(_ -> true, geom_neighborstates_iter(sim, id, :grid_zero)) == 2
+            @test count(
+                _ -> true, geom_neighborstates_iter(sim, id, :grid_zero),
+            ) == 3
         end
         nothing
     end

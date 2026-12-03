@@ -626,5 +626,26 @@ range. There are no separate MPI sub-events or new MPI calls. Window
 management, synchronization, and shared-memory writes do not report
 payload bytes. Query time remains in `transition`.
 
-The HDF5 metadata version is 6. Only new label IDs are appended. Existing
+### RandomNeighborhood events
+
+Record one `prepare_random` interval per selected random neighborhood
+and rank. Its `type` field identifies the candidate agent type. The four
+child events are not added to the parent duration.
+
+| Event | Kind | Measured work and counters |
+| --- | --- | --- |
+| `prepare_random` | `phase` | Complete sample preparation; no byte counters. |
+| `random_before_request` | `phase` | Candidate mapping and count exchange, drawing, local results, request packing, request count exchange, and request buffer allocation. |
+| `random_request_exchange` | `alltoallv` | Exchange remote candidate ordinals; record send and receive item counts and logical buffer bytes. |
+| `random_reply_exchange` | `alltoallv` | Exchange neighbor IDs and optional projections; record send and receive item counts and logical buffer bytes. |
+| `random_after_reply` | `phase` | Store replies at the original draw positions; `items` is the number of replies stored. |
+
+Reply construction and reply buffer allocation are measured only by the
+parent. Candidate and request count exchanges have no separate byte
+counters, so the two exchange events do not describe the total traffic.
+Logical buffer bytes are not measured network traffic. No additional MPI
+calls are introduced. The dashboard exposes `prepare_random` in the phase
+selector; its children are visible in the timeline and event table.
+
+The HDF5 metadata version is 7. Only new label IDs are appended. Existing
 IDs, event kinds, and the compound event layout are unchanged.

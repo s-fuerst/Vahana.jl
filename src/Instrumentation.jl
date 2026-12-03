@@ -92,6 +92,13 @@ end
     EL_cell_index_fill
     EL_cell_publish
 
+    # --- RandomNeighborhood ---
+    EL_prepare_random
+    EL_random_before_request
+    EL_random_request_exchange
+    EL_random_reply_exchange
+    EL_random_after_reply
+
     # --- Test-only (test/instrumentation_smoke.jl) ---
     # EL_bench
     # EL_probe
@@ -186,6 +193,11 @@ const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
     :cell_shared_alloc                  => EL_cell_shared_alloc,
     :cell_index_fill                    => EL_cell_index_fill,
     :cell_publish                       => EL_cell_publish,
+    :prepare_random          => EL_prepare_random,
+    :random_before_request   => EL_random_before_request,
+    :random_request_exchange => EL_random_request_exchange,
+    :random_reply_exchange   => EL_random_reply_exchange,
+    :random_after_reply      => EL_random_after_reply,
 )
 
 # Per-agent timing accumulator used only when diagnostic instrumentation is
@@ -594,7 +606,7 @@ end
 # Version of the /instrumentation metadata schema (enum-name attributes and
 # format_version). Bump when the /instrumentation layout or the
 # enum-to-integer mapping changes.
-const INST_FORMAT_VERSION = 6
+const INST_FORMAT_VERSION = 7
 
 """Enum member names without their declaration prefix (`EL_`, `EC_`, `EK_`),
 in declaration order"""

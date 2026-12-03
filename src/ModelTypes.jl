@@ -1,6 +1,7 @@
 export ModelTypes
 export register_agenttype!, register_edgetype!, register_param!, register_global!
 export register_geom_neighborhood!
+export register_random_neighborhood!
 
 
 Base.@kwdef struct Param{T}
@@ -40,6 +41,8 @@ Base.@kwdef struct ModelTypes
     params::Vector{Param} = Vector{Param}()
     globals::Vector{Global} = Vector{Global}()
     geom_neighborhoods::Vector{GeometricRegistration} = GeometricRegistration[]
+    # Registered random neighborhood definitions.
+    random_neighborhoods::Vector{RandomRegistration} = RandomRegistration[]
     assymbol::Dict{DataType, Symbol} = Dict{DataType, Symbol}()
 end
 
@@ -347,6 +350,9 @@ function register_geom_neighborhood!(
     @assert !(name in (registration.name for registration in types.geom_neighborhoods)) (
         "Geometric neighborhood $name is already registered"
     )
+    @assert !(name in (
+        registration.name for registration in types.random_neighborhoods
+    )) "Neighborhood $name is already registered as random"
 
     inferred_type(f, agent_type) =
         Core.Compiler.return_type(f, Tuple{agent_type})
@@ -458,6 +464,71 @@ register_geom_neighborhood!(
     kwargs...,
 ) = types -> register_geom_neighborhood!(
     types, name, space, query_types, neighbor_types; kwargs...,
+)
+
+"""
+    register_random_neighborhood!(types, name, definition)
+    register_random_neighborhood!(types, name, neighbor_type; kwargs...)
+
+Register a random neighborhood under `name` and return `types`.
+
+The first form registers a `RandomNeighborhood` definition. The second
+constructs one from `neighbor_type` and the constructor keyword arguments.
+Register the candidate agent type first, and register the neighborhood
+before calling `create_model`.
+
+Neighborhood names must be unique across random and geometric neighborhoods.
+Both forms also have pipeable variants without the `types` argument.
+
+See also [`RandomNeighborhood`](@ref) and [`apply!`](@ref).
+"""
+function register_random_neighborhood!(
+    types::ModelTypes,
+    name::Symbol,
+    definition::RandomNeighborhood,
+)
+    @assert !(name in (
+        registration.name for registration in types.random_neighborhoods
+    )) "Random neighborhood $name is already registered"
+
+    @assert !(name in (
+        registration.name for registration in types.geom_neighborhoods
+    )) "Neighborhood $name is already registered as geometric"
+
+    agent_type = definition.neighbor_type
+    @assert agent_type in types.nodes_types (
+        "Agent type $agent_type is not registered"
+    )
+
+    push!(
+        types.random_neighborhoods,
+        RandomRegistration(name, definition),
+    )
+
+    types
+end
+
+register_random_neighborhood!(
+    name::Symbol,
+    definition::RandomNeighborhood,
+) = types -> register_random_neighborhood!(types, name, definition)
+
+function register_random_neighborhood!(
+    types::ModelTypes,
+    name::Symbol,
+    neighbor_type::DataType;
+    kwargs...,
+)
+    definition = RandomNeighborhood(neighbor_type; kwargs...)
+    register_random_neighborhood!(types, name, definition)
+end
+
+register_random_neighborhood!(
+    name::Symbol,
+    neighbor_type::DataType;
+    kwargs...,
+) = types -> register_random_neighborhood!(
+    types, name, neighbor_type; kwargs...,
 )
 
 

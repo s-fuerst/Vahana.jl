@@ -1,0 +1,629 @@
+--- a/src/GeometricSpace.jl
++++ b/src/GeometricSpace.jl
+@@ -1,7 +1,9 @@
+ export Euclidean, Manhattan, Chebyshev
+ export GeometricSpace, GridSpace, ContinuousSpace
+ export geom_isvalidposition, geom_wrap, geom_move, geom_displacement, geom_distance
++export random_nearby_pos
+ 
++import Random: AbstractRNG, default_rng, rand, randexp, randn
+ using StaticArrays: SVector
+ 
+ abstract type GeometricMetric end
+@@ -652,3 +654,420 @@
+ 
+     nothing
+ end
++
++const _GeomSampleRadius = Union{Integer,Rational,AbstractFloat}
++const _GEOM_OFFSET_LIMIT = 4_096
++const _GEOM_CACHE_LIMIT = 16
++const _GEOM_OFFSET_CACHE = Dict{Any,Any}()
++const _GEOM_OFFSET_LOCK = ReentrantLock()
++
++"""
++    random_nearby_pos([rng], space, current_pos, radius;
++                      exclude_origin=false, clamp_nonperiodic=false)
++
++Sample a position within `radius` of `current_pos` using the space's metric.
++By default, valid grid points are equally likely and continuous sampling is
++uniform by volume up to Float64 rounding. The finite, nonnegative radius must
++be strictly less than half the period on each periodic axis.
++
++With `clamp_nonperiodic=true`, sample from the full metric ball before
++clamping to the nonperiodic bounds. Different offsets may then lead to the
++same position, so positions near the boundary are not equally likely.
++Periodic axes always wrap.
++
++With `exclude_origin=true`, a grid sample cannot return the starting point,
++even after clamping. This throws `ArgumentError` for a continuous space or
++if there is no other reachable grid position.
++
++Return an `SVector` with the grid's bound type or with `Float64` coordinates
++for a continuous space. Continuous bounds must be representable as Float64;
++the continuous radius is converted to Float64 for sampling.
++"""
++function random_nearby_pos(
++    space::GeometricSpace, current_pos, radius::_GeomSampleRadius; kwargs...,
++)
++    random_nearby_pos(default_rng(), space, current_pos, radius; kwargs...)
++end
++
++function _geom_sample_check(
++    space, pos, radius, ::Val{N}, coordinate_type,
++) where {N}
++    if !(isfinite(radius) && radius >= 0)
++        throw(ArgumentError("Radius must be finite and nonnegative."))
++    end
++    if !(pos isa Union{Tuple,AbstractVector} && length(pos) == N &&
++         all(x -> x isa coordinate_type, pos) &&
++         geom_isvalidposition(space, pos))
++        throw(ArgumentError("Invalid starting position for this space."))
++    end
++    nothing
++end
++
++# Compute floor(radius^2) without rounding the square of a binary float.
++function _geom_sample_square(radius::Union{Float16,Float32,Float64})
++    r = Float64(radius)
++    if r < 0x1p64
++        fraction, exponent = frexp(r)
++        significand = UInt128(ldexp(fraction, 53))
++        square = significand * significand
++        shift = 2 * (exponent - 53)
++        shift >= 0 ? square << shift : square >> min(-shift, 128)
++    else
++        floor(BigInt, Rational{BigInt}(r)^2)
++    end
++end
++
++function _geom_sample_square(radius::Real)
++    if isinteger(radius) && radius <= typemax(UInt64)
++        UInt128(radius)^2
++    else
++        floor(BigInt, Rational{BigInt}(radius)^2)
++    end
++end
++
++_geom_sample_budget(::Euclidean, radius) = _geom_sample_square(radius)
++
++function _geom_sample_budget(::Manhattan, radius)
++    radius < 0x1p128 ? floor(UInt128, radius) : floor(BigInt, radius)
++end
++
++_geom_sample_budget(::Chebyshev, radius) = nothing
++_geom_sample_grid_inside(::Chebyshev, delta, ::Nothing) = true
++_geom_sample_cost(::Manhattan, magnitude) = magnitude
++_geom_sample_cost(::Euclidean, magnitude) = magnitude * magnitude
++
++function _geom_sample_grid_inside(metric, delta, budget)
++    inside = true
++    for component in delta
++        # Any difference of two Int64s, squared, fits in UInt128. Its sum
++        # with other squares need not fit, so subtract from the budget.
++        magnitude = component isa Int128 ? UInt128(abs(component)) :
++                    abs(component)
++        cost = _geom_sample_cost(metric, magnitude)
++        if cost > budget
++            inside = false
++            break
++        end
++        budget -= cost
++    end
++    inside
++end
++
++function _geom_sample_grid_half_ok(radius::Integer, period)
++    radius <= (period - 1) ÷ 2
++end
++
++function _geom_sample_grid_half_ok(
++    radius::Union{Float16,Float32,Float64}, period,
++)
++    2 * Float64(radius) < period
++end
++
++function _geom_sample_grid_half_ok(radius::Real, period)
++    2 * Rational{BigInt}(radius) < period
++end
++
++function _geom_sample_offsets(
++    metric, dimensions::Val{N}, extent, budget,
++) where {N}
++    side = 2 * extent + 1
++    capacity = _GEOM_OFFSET_LIMIT
++    for _ in 1:N
++        capacity = capacity ÷ side
++    end
++
++    offsets = nothing
++    if capacity > 0
++        key = (typeof(metric), N, extent, budget)
++        offsets = lock(_GEOM_OFFSET_LOCK) do
++            get!(_GEOM_OFFSET_CACHE, key) do
++                if length(_GEOM_OFFSET_CACHE) >= _GEOM_CACHE_LIMIT
++                    delete!(_GEOM_OFFSET_CACHE, first(keys(_GEOM_OFFSET_CACHE)))
++                end
++                _geom_build_offsets(metric, dimensions, extent, budget)
++            end
++        end::Vector{SVector{N,Int128}}
++    end
++    offsets
++end
++
++function _geom_build_offsets(metric, ::Val{N}, extent, budget) where {N}
++    origin = zero(SVector{N,Int128})
++    offsets = [origin]
++    ranges = ntuple(_ -> -extent:extent, N)
++    for coordinates in Iterators.product(ranges...)
++        delta = SVector{N,Int128}(coordinates)
++        if delta != origin && _geom_sample_grid_inside(metric, delta, budget)
++            push!(offsets, delta)
++        end
++    end
++    offsets
++end
++
++function _geom_grid_ranges(space::GridSpace{N}, center, extent, clamp) where {N}
++    ntuple(N) do axis
++        lo, hi = space.bounds[axis]
++        if space.periodic[axis] || clamp
++            -extent:extent
++        else
++            lower = max(-extent, Int128(lo) - center[axis])
++            upper = min(extent, Int128(hi) - center[axis])
++            lower:upper
++        end
++    end
++end
++
++function _geom_grid_target(space, center, delta, clamp_nonperiodic)
++    geom_wrap(space, center + delta, clamp_nonperiodic)
++end
++
++function _geom_grid_target(
++    space::GridSpace{N,B}, center, delta::SVector{N,BigInt}, clamp_nonperiodic,
++) where {N,B}
++    # This path is only reached when clamping with a radius above UInt64.
++    # The half-period rule precludes such a radius on any periodic axis.
++    SVector{N,B}(ntuple(N) do axis
++        lo, hi = space.bounds[axis]
++        clamp(center[axis] + delta[axis], lo, hi)
++    end)
++end
++
++function _geom_grid_draw(
++    rng, space::GridSpace{N,B}, center, extent::T, budget,
++    exclude_origin, clamp_nonperiodic,
++) where {N,B,T}
++    ranges = _geom_grid_ranges(space, center, extent, clamp_nonperiodic)
++    offsets = if T === Int128
++        _geom_sample_offsets(space.metric, Val(N), extent, budget)
++    else
++        nothing
++    end
++    full_box = all(==(-extent:extent), ranges)
++    if offsets !== nothing && !full_box
++        # When the clipped box has fewer candidates, draw from it instead.
++        capacity = length(offsets) - Int(exclude_origin) - 1
++        for range in ranges
++            capacity = capacity ÷ length(range)
++        end
++        if capacity > 0
++            offsets = nothing
++        end
++    end
++
++    result = SVector{N,B}(center)
++    while true
++        delta = if offsets === nothing
++            SVector{N,T}(map(range -> rand(rng, range), ranges))
++        else
++            first_index = exclude_origin ? 2 : 1
++            offsets[rand(rng, first_index:length(offsets))]
++        end
++        if offsets !== nothing ||
++           _geom_sample_grid_inside(space.metric, delta, budget)
++            in_bounds = offsets === nothing || full_box || all(1:N) do axis
++                delta[axis] in ranges[axis]
++            end
++            if in_bounds
++                target = _geom_grid_target(
++                    space, center, delta, clamp_nonperiodic,
++                )
++                if !exclude_origin || target != center
++                    result = SVector{N,B}(target)
++                    break
++                end
++            end
++        end
++    end
++    result
++end
++
++function random_nearby_pos(
++    rng::AbstractRNG, space::GridSpace{N,B}, current_pos,
++    radius::_GeomSampleRadius;
++    exclude_origin::Bool=false, clamp_nonperiodic::Bool=false,
++) where {N,B}
++    pos = _geom_coordinates(current_pos)
++    _geom_sample_check(space, pos, radius, Val(N), SupportedGridCoordinate)
++    for axis in 1:N
++        if space.periodic[axis]
++            lo, hi = space.bounds[axis]
++            period = Int128(hi) - Int128(lo) + 1
++            if !_geom_sample_grid_half_ok(radius, period)
++                throw(ArgumentError(
++                    "Radius must be less than half the period on axis $axis."
++                ))
++            end
++        end
++    end
++    movable = radius >= 1 && any(b -> b[1] < b[2], space.bounds)
++    if exclude_origin && !movable
++        throw(ArgumentError("No non-origin grid position is within radius."))
++    end
++
++    if movable
++        center = SVector{N,Int128}(pos)
++        max_extent = Int128(typemax(UInt64))
++        extent = if radius <= max_extent
++            floor(Int128, radius)
++        elseif clamp_nonperiodic
++            floor(BigInt, radius)
++        else
++            max_extent
++        end
++        budget = _geom_sample_budget(space.metric, radius)
++        _geom_grid_draw(
++            rng, space, center, extent, budget,
++            exclude_origin, clamp_nonperiodic,
++        )
++    else
++        SVector{N,B}(pos)
++    end
++end
++
++function _geom_sample_unit(rng, ::Euclidean, ::Val{N}) where {N}
++    direction = ntuple(_ -> randn(rng), N)
++    norm = foldl(hypot, direction; init=0.0)
++    while norm == 0
++        direction = ntuple(_ -> randn(rng), N)
++        norm = foldl(hypot, direction; init=0.0)
++    end
++    radial = rand(rng)^(1 / N)
++    map(x -> radial * (x / norm), direction)
++end
++
++function _geom_sample_unit(rng, ::Manhattan, ::Val{N}) where {N}
++    # The extra exponential supplies the unused part of the L1 budget.
++    weights = ntuple(_ -> randexp(rng), N)
++    total = sum(weights) + randexp(rng)
++    while total == 0
++        weights = ntuple(_ -> randexp(rng), N)
++        total = sum(weights) + randexp(rng)
++    end
++    map(weights) do weight
++        sign = rand(rng, Bool) ? 1.0 : -1.0
++        sign * (weight / total)
++    end
++end
++
++# Log of the ball volume divided by the volume of its enclosing cube.
++_geom_sample_log_fraction(::Euclidean, n) =
++    sum(k -> log(π / (2 * k)), n:-2:2; init=0.0)
++_geom_sample_log_fraction(::Manhattan, n) =
++    -sum(log, 2:n; init=0.0)
++
++function _geom_sample_use_box(metric, limits, radius)
++    clipped = any(interval -> interval != (-radius, radius), limits)
++    if metric isa Chebyshev || length(limits) == 1
++        true
++    elseif clipped
++        log_fraction = sum(limits) do (lo, hi)
++            log((hi / radius - lo / radius) / 2)
++        end
++        log_fraction <= _geom_sample_log_fraction(metric, length(limits))
++    else
++        false
++    end
++end
++
++_geom_sample_norm(::Euclidean, delta) = foldl(hypot, delta; init=0.0)
++_geom_sample_norm(::Manhattan, delta) = sum(abs, delta)
++_geom_sample_norm(::Chebyshev, delta) = maximum(abs, delta)
++
++function _geom_sample_target(center, delta, lo, hi, periodic, clamp_nonperiodic)
++    if periodic && delta >= hi - center
++        target = lo + (delta - (hi - center))
++    elseif periodic && delta < lo - center
++        target = hi + (delta - (lo - center))
++    elseif !periodic && clamp_nonperiodic
++        target = clamp(center + delta, lo, hi)
++    else
++        target = center + delta
++    end
++    # Rounding may land on the excluded endpoint on a periodic axis.
++    periodic && target == hi ? lo : target
++end
++
++function _geom_sample_continuous_half_ok(radius, r, width)
++    if r == radius
++        2 * r < width
++    else
++        2 * Rational{BigInt}(radius) < Rational{BigInt}(width)
++    end
++end
++
++function random_nearby_pos(
++    rng::AbstractRNG, space::ContinuousSpace{N}, current_pos,
++    radius::_GeomSampleRadius;
++    exclude_origin::Bool=false, clamp_nonperiodic::Bool=false,
++) where {N}
++    if exclude_origin
++        throw(ArgumentError("exclude_origin is only supported for GridSpace."))
++    end
++    _geom_sample_check(
++        space, current_pos, radius, Val(N), SupportedContinuousCoordinate,
++    )
++    center = SVector{N,Float64}(current_pos)
++    r = Float64(radius)
++    if !isfinite(r) || (r == 0 && radius != 0)
++        throw(ArgumentError("Radius is outside the Float64 sampling range."))
++    end
++    bounds = ntuple(N) do axis
++        lo, hi = space.bounds[axis]
++        lower, upper = Float64(lo), Float64(hi)
++        if lower != lo || upper != hi
++            throw(ArgumentError("Continuous bounds must fit in Float64."))
++        end
++        if space.periodic[axis] &&
++           !_geom_sample_continuous_half_ok(radius, r, upper - lower)
++            throw(ArgumentError(
++                "Radius must be less than half the period on axis $axis."
++            ))
++        end
++        lower, upper
++    end
++
++    result = center
++    if r > 0
++        limits = ntuple(N) do axis
++            lo, hi = bounds[axis]
++            if space.periodic[axis] || clamp_nonperiodic
++                (-r, r)
++            else
++                (max(-r, lo - center[axis]), min(r, hi - center[axis]))
++            end
++        end
++        use_box = _geom_sample_use_box(space.metric, limits, r)
++        while true
++            delta = if use_box
++                map(limits) do (lo, hi)
++                    u = rand(rng)
++                    (1 - u) * lo + u * hi
++                end
++            else
++                map(x -> r * x, _geom_sample_unit(rng, space.metric, Val(N)))
++            end
++            in_region = if use_box
++                _geom_sample_norm(space.metric, delta) <= r
++            else
++                all(axis -> limits[axis][1] <= delta[axis] <= limits[axis][2],
++                    1:N)
++            end
++            if in_region
++                candidate = SVector{N,Float64}(ntuple(N) do axis
++                    lo, hi = bounds[axis]
++                    _geom_sample_target(
++                        center[axis], delta[axis], lo, hi,
++                        space.periodic[axis], clamp_nonperiodic,
++                    )
++                end)
++                displacement = geom_displacement(space, center, candidate)
++                if geom_isvalidposition(space, candidate) &&
++                   _geom_sample_norm(space.metric, displacement) <= radius
++                    result = candidate
++                    break
++                end
++            end
++        end
++    end
++    result
++end
+--- a/test/geometric_space.jl
++++ b/test/geometric_space.jl
+@@ -1,6 +1,7 @@
+ module GeometricSpaceTests
+ 
+ using Test
++using Random: Xoshiro
+ import Vahana
+ using Vahana: @mayassert
+ using StaticArrays: SVector
+@@ -774,4 +775,185 @@
+     )
+ end
+ 
++
++@testset "random_nearby_pos validation and periods" begin
++    grid = GridSpace(((0, 8), (0, 1)); periodic=(true, false))
++    cont = ContinuousSpace(((0.0, 9.0), (0.0, 1.0)); periodic=(true, false))
++    for (space, pos) in ((grid, (0, 0)), (cont, (0.0, 0.0)))
++        @test random_nearby_pos(space, pos, 0) == SVector(pos)
++        @test geom_isvalidposition(space, random_nearby_pos(space, pos, 4))
++        for r in (-1, Inf, NaN, 4.5, 5)
++            @test_throws ArgumentError random_nearby_pos(space, pos, r)
++        end
++        @test_throws ArgumentError random_nearby_pos(space, (0,), 1)
++    end
++    @test_throws ArgumentError random_nearby_pos(cont, (9.0, 0.0), 1)
++    @test_throws ArgumentError random_nearby_pos(grid, (9, 0), 1)
++    @test random_nearby_pos(grid, CartesianIndex(8, 0), 0.9) == SVector(8, 0)
++    @test_throws ArgumentError random_nearby_pos(cont, (0.0, 0.0), 9 // 2)
++    rational_sample = random_nearby_pos(cont, (0.0, 0.0), 7 // 3)
++    @test geom_isvalidposition(cont, rational_sample)
++end
++
++@testset "random_nearby_pos grid frequencies" begin
++    for metric in (:chebyshev, :manhattan, :euclidean)
++        space = GridSpace(((0, 8), (0, 8)); periodic=(true, false), metric)
++        rng = Xoshiro(42)
++        center = CartesianIndex(0, 0)
++        radius = 2.5
++        counts = Dict(
++            SVector(x, y) => 0 for x in 0:8 for y in 0:8
++            if geom_distance(space, center, (x, y)) <= radius
++        )
++        n = 12_000
++        for _ in 1:n
++            counts[random_nearby_pos(rng, space, center, radius)] += 1
++        end
++        @test any(p -> p[1] == 8, keys(counts))
++        expected = n / length(counts)
++        @test all(c -> abs(c - expected) < 0.18 * expected, values(counts))
++    end
++end
++
++@testset "random_nearby_pos grid overflow" begin
++    lo, hi = typemin(Int64), typemax(Int64)
++    span = Int128(hi) - Int128(lo)
++    metric = Euclidean()
++    budget = _geom_sample_budget(metric, span)
++    @test _geom_sample_grid_inside(metric, (span, 0), budget)
++    @test !_geom_sample_grid_inside(metric, (span, span), budget)
++    n = Int128(1) << 53
++    budget = _geom_sample_budget(metric, Float64(n))
++    @test !_geom_sample_grid_inside(metric, (n, 1), budget)
++    for r in (nextfloat(0.0), 1.5, prevfloat(5.0), 5.0, 0x1p64, 0x1p65)
++        @test _geom_sample_square(r) == floor(BigInt, Rational{BigInt}(r)^2)
++    end
++    space = GridSpace(((lo, hi),); metric=:euclidean)
++    @test random_nearby_pos(Xoshiro(4), space, (lo,), span) isa SVector{1,Int64}
++end
++
++@testset "random_nearby_pos continuous frequencies" begin
++    for metric in (:chebyshev, :manhattan, :euclidean)
++        for (height, radius) in ((10.0, 2.0), (0.01, 2.0))
++            space = ContinuousSpace(
++                ((0.0, 10.0), (0.0, height)); periodic=(true, false), metric,
++            )
++            rng = Xoshiro(42)
++            center = SVector(0.0, 0.0)
++            n = 8_000
++            inner = 0
++            wrapped = 0
++            valid = true
++            for _ in 1:n
++                pos = random_nearby_pos(rng, space, center, radius)
++                distance = geom_distance(space, center, pos)
++                valid &= geom_isvalidposition(space, pos) && distance <= radius
++                inner += distance <= radius / 2
++                wrapped += pos[1] > 5.0
++            end
++            @test valid
++            @test abs(wrapped / n - 0.5) < 0.03
++            # A half-ball retains the r^2 volume law. In a thin strip the
++            # fraction approaches 1/2, by the length along the periodic axis.
++            expected = height > radius ? 0.25 : 0.5
++            @test abs(inner / n - expected) < 0.03
++        end
++    end
++    space = ContinuousSpace(((-1.0, 1.0),))
++    @test random_nearby_pos(Xoshiro(42), space, (0.0,), 1) ==
++          random_nearby_pos(Xoshiro(42), space, (0.0,), 1)
++
++    wide = ContinuousSpace(((-1e200, 1e200), (-1e200, 1e200)))
++    p = random_nearby_pos(Xoshiro(10), wide, (0.0, 0.0), 1e200)
++    @test geom_isvalidposition(wide, p)
++    @test hypot(p...) <= 1e200
++end
++
++@testset "random_nearby_pos offset cache" begin
++    metric = Euclidean()
++    r = Int128(2)
++    budget = _geom_sample_budget(metric, 2.5)
++    offsets = _geom_sample_offsets(metric, Val(2), r, budget)
++    @test offsets === _geom_sample_offsets(metric, Val(2), r, budget)
++    @test first(offsets) == SVector(0, 0)
++    expected = Set(
++        SVector(x, y) for x in -2:2 for y in -2:2 if x^2 + y^2 <= 6
++    )
++    @test Set(offsets) == expected
++
++    big_r = Int128(40)
++    budget = _geom_sample_budget(metric, big_r)
++    @test _geom_sample_offsets(metric, Val(2), big_r, budget) === nothing
++    space = GridSpace(((0, 100), (0, 100)); metric=:euclidean)
++    rng = Xoshiro(79)
++    origin = (0, 0)
++    samples = [
++        random_nearby_pos(rng, space, origin, big_r; exclude_origin=true)
++        for _ in 1:500
++    ]
++    @test all(samples) do p
++        p != SVector(origin) && geom_isvalidposition(space, p) &&
++            geom_distance(space, origin, p) <= big_r
++    end
++
++    for extent in Int128(1):Int128(_GEOM_CACHE_LIMIT + 1)
++        _geom_sample_offsets(Chebyshev(), Val(1), extent, nothing)
++    end
++    @test length(_GEOM_OFFSET_CACHE) == _GEOM_CACHE_LIMIT
++end
++
++@testset "random_nearby_pos origin and clamping" begin
++    grid = GridSpace(((0, 4),))
++    singleton = GridSpace(((0, 0),))
++    continuous = ContinuousSpace(((0.0, 4.0),))
++    @test_throws ArgumentError random_nearby_pos(
++        continuous, (0.0,), 0; exclude_origin=true,
++    )
++    @test_throws ArgumentError random_nearby_pos(
++        singleton, (0,), 10; exclude_origin=true, clamp_nonperiodic=true,
++    )
++    @test_throws ArgumentError random_nearby_pos(
++        grid, (0,), 0.9; exclude_origin=true,
++    )
++    @test random_nearby_pos(grid, (0,), 1; exclude_origin=true) == SVector(1)
++    @test random_nearby_pos(
++        grid, (0,), 1; exclude_origin=true, clamp_nonperiodic=true,
++    ) == SVector(1)
++
++    n = 8_000
++    for (space, center, expected) in
++            ((grid, (0,), 0.6), (continuous, (0.0,), 0.5))
++        rng = Xoshiro(17)
++        at_origin = count(
++            _ -> random_nearby_pos(
++                rng, space, center, 2; clamp_nonperiodic=true,
++            ) == SVector(center),
++            1:n,
++        )
++        @test abs(at_origin / n - expected) < 0.03
++    end
++
++    mixed = ContinuousSpace(
++        ((0.0, 10.0), (0.0, 4.0)); periodic=(true, false),
++    )
++    rng = Xoshiro(33)
++    samples = [
++        random_nearby_pos(
++            rng, mixed, (0.0, 0.0), 2; clamp_nonperiodic=true,
++        ) for _ in 1:400
++    ]
++    @test any(p -> p[1] > 8 && p[2] == 0, samples)
++    @test all(p -> geom_isvalidposition(mixed, p), samples)
++
++    # An offset range wider than UInt64 must not truncate before clamping.
++    for metric in (:chebyshev, :manhattan, :euclidean)
++        wide = GridSpace(((0, 4),); metric)
++        p = random_nearby_pos(
++            Xoshiro(21), wide, (0,), big(1) << 70;
++            clamp_nonperiodic=true, exclude_origin=true,
++        )
++        @test 1 <= only(p) <= 4
++    end
++end
++
+ end

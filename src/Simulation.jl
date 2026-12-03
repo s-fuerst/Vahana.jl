@@ -120,6 +120,9 @@ Returns a [`Model`](@ref) that can be used in
 function create_model(typeinfos::ModelTypes, name::String)
     simsymbol = Symbol(name)
     geomsymbol = construct_geom_fields(typeinfos.geom_neighborhoods, simsymbol)
+    randomsymbol = _construct_random_fields(
+        typeinfos.random_neighborhoods, simsymbol,
+    )
 
     edgefields = [
         Expr(Symbol("="),
@@ -160,6 +163,7 @@ function create_model(typeinfos::ModelTypes, name::String)
                   :(external::Dict{Any, Any}),
                   :(instrumentation::Instrumentation),
                   :(geom_neighborhoods::$geomsymbol = $geomsymbol()),
+                  :(random_neighborhoods::$randomsymbol = $randomsymbol()),
                   edgefields...,
                   nodefields...)
     
@@ -759,9 +763,12 @@ used for edgetypes without the :SingleType hint.
 See also [`apply`](@ref) and the [Applying Transition Function section
 in the tutorial](tutorial1.md#Applying-Transition-Functions)
 
-Use `neighborhoods` to select registered geometric neighborhoods for this
-transition. Pass `nothing`, a name such as `:food`, or a vector of names.
-All MPI ranks must select the same neighborhoods in the same order.
+Use `neighborhoods` to select registered geometric or random neighborhoods
+for this transition. Pass `nothing`, a name such as `:food`, or a vector
+of names. All MPI ranks must select the same neighborhoods in the same
+order. Agent types required by the selected neighborhoods are prepared
+for reading automatically; this does not change the `read` argument
+used for the transition callback.
 """
 function apply!(sim::Simulation,
          func::Function,
@@ -781,10 +788,13 @@ function apply!(sim::Simulation,
     neighborhoods = applicable(iterate, neighborhoods) || neighborhoods === nothing ?
         neighborhoods : [ neighborhoods ]
 
-    runtimes = map(
-        name -> getfield(sim.geom_neighborhoods, name),
-        unique(something(neighborhoods, ())),
-    )
+    runtimes = map(unique(something(neighborhoods, ()))) do name
+        if hasfield(typeof(sim.random_neighborhoods), name)
+            getfield(sim.random_neighborhoods, name)
+        else
+            getfield(sim.geom_neighborhoods, name)
+        end
+    end
 
     with_logger(sim) do
         @info "<Begin> apply!" func transition=sim.num_transitions+1
@@ -806,7 +816,13 @@ function apply!(sim::Simulation,
     prepared_read = unique(read)
     for runtime in runtimes
         definition = runtime.registration.definition
-        for T in (definition.query_types..., definition.neighbor_types...)
+        required_types = if runtime isa RandomNeighborhoodRuntime
+            (definition.neighbor_type,)
+        else
+            (definition.query_types..., definition.neighbor_types...)
+        end
+
+        for T in required_types
             if !(T in prepared_read)
                 push!(prepared_read, T)
             end
@@ -843,8 +859,12 @@ function apply!(sim::Simulation,
     end
 
     for runtime in runtimes
-        _inst_phase(sim, :prepare_spatial) do
-            runtime.prepared = geom_prepare!(sim, runtime)
+        if runtime isa RandomNeighborhoodRuntime
+            _random_prepare!(sim, runtime, call, with_edge)
+        else
+            _inst_phase(sim, :prepare_spatial) do
+                runtime.prepared = geom_prepare!(sim, runtime)
+            end
         end
     end
 
@@ -900,9 +920,13 @@ function apply!(sim::Simulation,
     end
 
     for runtime in runtimes
-        _inst_phase(sim, :finish_spatial) do
-            geom_release!(sim, runtime)
-            runtime.prepared = nothing
+        if runtime isa RandomNeighborhoodRuntime
+            _random_release!(runtime)
+        else
+            _inst_phase(sim, :finish_spatial) do
+                geom_release!(sim, runtime)
+                runtime.prepared = nothing
+            end
         end
     end
 

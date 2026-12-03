@@ -4,7 +4,9 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
-PRE_PHASES = ["prepare_read", "prepare_write", "prepare_spatial"]
+PRE_PHASES = [
+    "prepare_read", "prepare_write", "prepare_spatial", "prepare_random",
+]
 POST_PHASES = ["edges_remove", "edges_add", "finish_read", "finish_write", "finish_spatial"]
 CELL_PHASES = [
     "cell_layout_select", "cell_collect_pack", "cell_exchange",

@@ -486,62 +486,62 @@ function step!(sim)
     update_globals(sim)
 end;
 
-Now we can run the simulation 
+# Now we can run the simulation 
 
-for _ in 1:400 step!(ppsim) end
+# for _ in 1:400 step!(ppsim) end
 
-# ## Plots
+# # ## Plots
 
-# To visualize the results we use the Makie package.
+# # To visualize the results we use the Makie package.
 
-# ### Time series
+# # ### Time series
 
-# First, we will generate a line chart for the time series data stored in
-# the global state. Vahana provides the `plot_globals` function for this
-# purpose. This function not only returns the Makie Figure itself but also the
-# Axis and Plots, allowing for further processing of the result. If you
-# wish to display the default result, you can utilize the Julia `first`
-# function to extract the figure from the returned tuple.
+# # First, we will generate a line chart for the time series data stored in
+# # the global state. Vahana provides the `plot_globals` function for this
+# # purpose. This function not only returns the Makie Figure itself but also the
+# # Axis and Plots, allowing for further processing of the result. If you
+# # wish to display the default result, you can utilize the Julia `first`
+# # function to extract the figure from the returned tuple.
 
-plot_globals(ppsim, [ :predator_pop, :prey_pop, :cells_with_food ]) |> first
+# plot_globals(ppsim, [ :predator_pop, :prey_pop, :cells_with_food ]) |> first
 
-# ### Spatial distribution
+# # ### Spatial distribution
 
-# To visualize the spatial information we can use `heatmap` in
-# combination with the Vahana's `calc_raster` function. E.g. the
-# number of Position{Prey} edges connected to a cell give us the
-# number of Prey individuals currently on that cell.
+# # To visualize the spatial information we can use `heatmap` in
+# # combination with the Vahana's `calc_raster` function. E.g. the
+# # number of Position{Prey} edges connected to a cell give us the
+# # number of Prey individuals currently on that cell.
 
-# It would be nice to have a colorbar for the heatmaps so we define a small
-# helper function that can be used in a pipe.
+# # It would be nice to have a colorbar for the heatmaps so we define a small
+# # helper function that can be used in a pipe.
 
-function add_colorbar(hm)
-    Makie.Colorbar(hm.figure[:,2], hm.plot)
-    hm
-end;
+# function add_colorbar(hm)
+#     Makie.Colorbar(hm.figure[:,2], hm.plot)
+#     hm
+# end;
 
-# #### Predators Positions
+# # #### Predators Positions
 
-calc_raster(ppsim, :raster, Int64, [ PredatorOnCell ]) do id
-    num_edges(ppsim, id, PredatorOnCell)
-end |> heatmap |> add_colorbar
+# calc_raster(ppsim, :raster, Int64, [ PredatorOnCell ]) do id
+#     num_edges(ppsim, id, PredatorOnCell)
+# end |> heatmap |> add_colorbar
 
 
-# #### Prey Positions 
+# # #### Prey Positions 
 
-calc_raster(ppsim, :raster, Int64, [ PreyOnCell ]) do id
-    num_edges(ppsim, id, PreyOnCell)
-end |> heatmap |> add_colorbar
+# calc_raster(ppsim, :raster, Int64, [ PreyOnCell ]) do id
+#     num_edges(ppsim, id, PreyOnCell)
+# end |> heatmap |> add_colorbar
 
-# #### Cells that contains food
+# # #### Cells that contains food
 
-calc_raster(ppsim, :raster, Int64, [ Cell ]) do id
-    agentstate(ppsim, id, Cell).countdown == 0
-end |> heatmap |> add_colorbar 
+# calc_raster(ppsim, :raster, Int64, [ Cell ]) do id
+#     agentstate(ppsim, id, Cell).countdown == 0
+# end |> heatmap |> add_colorbar 
 
-# # Finish the Simulation
+# # # Finish the Simulation
 
-# As always, it is important to call `finish_simulation` at the end of the
-# simulation to avoid memory leaks.
+# # As always, it is important to call `finish_simulation` at the end of the
+# # simulation to avoid memory leaks.
 
-finish_simulation!(ppsim);
+# finish_simulation!(ppsim);
