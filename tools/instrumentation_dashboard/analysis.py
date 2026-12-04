@@ -7,12 +7,19 @@ import plotly.graph_objects as go
 PRE_PHASES = [
     "prepare_read", "prepare_write", "prepare_spatial", "prepare_random",
 ]
-POST_PHASES = ["edges_remove", "edges_add", "finish_read", "finish_write", "finish_spatial"]
+POST_PHASES = [
+    "edges_remove", "edges_add", "finish_read", "finish_write",
+    "finish_spatial", "finish_random",
+]
 CELL_PHASES = [
     "cell_layout_select", "cell_collect_pack", "cell_exchange",
     "cell_index_plan", "cell_shared_alloc", "cell_index_fill", "cell_publish",
 ]
-PHASES = PRE_PHASES + CELL_PHASES + ["transition"] + POST_PHASES
+RANDOM_PHASES = [
+    "random_collect_local", "random_shared_alloc", "random_exchange_ids",
+    "random_exchange_projections", "random_shared_publish",
+]
+PHASES = PRE_PHASES + CELL_PHASES + RANDOM_PHASES + ["transition"] + POST_PHASES
 COLLECTIVES = {
     "alltoall", "alltoallv", "allreduce", "win_fence", "allgather", "allgatherv",
 }
@@ -23,17 +30,23 @@ CELL_MPI_PHASES = {
     "cell_exchange", "cell_index_plan", "cell_shared_alloc", "cell_publish",
 }
 
+RANDOM_MPI_PHASES = {"random_shared_alloc", "random_shared_publish"}
+
 
 def _selected_phase_rows(data: pd.DataFrame, selected: list[str]):
     rows = data[data.phase.isin(selected)]
-    if "prepare_spatial" not in selected:
-        return rows
     keys = ["transition_nr", "rank"]
-    parent = rows.loc[rows.phase == "prepare_spatial", keys]
-    covered = pd.MultiIndex.from_frame(rows[keys]).isin(
-        pd.MultiIndex.from_frame(parent)
-    )
-    return rows.loc[~(rows.phase.isin(CELL_PHASES) & covered)]
+    for parent_phase, children in (
+        ("prepare_spatial", CELL_PHASES), ("prepare_random", RANDOM_PHASES),
+    ):
+        if parent_phase not in selected:
+            continue
+        parent = rows.loc[rows.phase == parent_phase, keys]
+        covered = pd.MultiIndex.from_frame(rows[keys]).isin(
+            pd.MultiIndex.from_frame(parent)
+        )
+        rows = rows.loc[~(rows.phase.isin(children) & covered)]
+    return rows
 
 
 def phases(events: pd.DataFrame) -> pd.DataFrame:
@@ -49,10 +62,12 @@ def phases(events: pd.DataFrame) -> pd.DataFrame:
         group = group.sort_values(["start_ns", "dur_ns"], ascending=[True, False])
         cell_build = group.label.isin(CELL_PHASES).any()
         uses_mpi = group.kind.isin(COLLECTIVES) | group.label.isin(
-            CELL_MPI_PHASES
+            CELL_MPI_PHASES | RANDOM_MPI_PHASES
         ) | (group.label.eq("cell_layout_select") & group.send_bytes.gt(0))
         if cell_build:
             uses_mpi |= group.label.eq("finish_spatial")
+        if group.label.eq("random_shared_alloc").any():
+            uses_mpi |= group.label.eq("finish_random")
         mpi = group.loc[uses_mpi]
         mpi_labels = set(mpi.label)
         starts = mpi.start_ns.to_numpy()

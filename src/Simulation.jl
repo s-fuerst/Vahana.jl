@@ -557,6 +557,12 @@ end
 
 
 function _free_memory!(sim)
+    # All ranks free shared pools in model registration order.
+    for name in fieldnames(typeof(sim.random_neighborhoods))
+        runtime = getfield(sim.random_neighborhoods, name)
+        _free_retained_storage!(runtime.storage)
+        runtime.samples = nothing
+    end
     for T in sim.typeinfos.nodes_types
         shmstatewin = windows(sim, T).shmstate
         if ! isnothing(shmstatewin)
@@ -817,7 +823,7 @@ function apply!(sim::Simulation,
     for runtime in runtimes
         definition = runtime.registration.definition
         required_types = if runtime isa RandomNeighborhoodRuntime
-            (definition.neighbor_type,)
+            definition.neighbor_types
         else
             (definition.query_types..., definition.neighbor_types...)
         end
@@ -860,7 +866,7 @@ function apply!(sim::Simulation,
 
     for runtime in runtimes
         if runtime isa RandomNeighborhoodRuntime
-            _random_prepare!(sim, runtime, call, with_edge)
+            _random_prepare!(sim, runtime)
         else
             _inst_phase(sim, :prepare_spatial) do
                 runtime.prepared = geom_prepare!(sim, runtime)
@@ -921,7 +927,10 @@ function apply!(sim::Simulation,
 
     for runtime in runtimes
         if runtime isa RandomNeighborhoodRuntime
-            _random_release!(runtime)
+            types = runtime.registration.definition.neighbor_types
+            _inst_phase(sim, :finish_random, _random_instrument_type(types)) do
+                _random_release!(runtime)
+            end
         else
             _inst_phase(sim, :finish_spatial) do
                 geom_release!(sim, runtime)

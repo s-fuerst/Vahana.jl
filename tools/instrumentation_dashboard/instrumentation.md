@@ -39,3 +39,19 @@ Byte counters include self and same-node destinations, not measured
 network traffic. Window operations and synchronization are timed within
 `cell_shared_alloc`, `cell_publish`, and `finish_spatial`; there are no
 separate window-operation or publication-barrier events.
+
+### RandomNeighborhood
+
+`prepare_random` includes local filtering and projection, the `join_sizes`
+count exchange, window allocation (`random_shared_alloc`), direct transfers
+(`random_exchange_ids` and `random_exchange_projections`), and publication
+(`random_shared_publish`). `random_collect_local` measures the local scan.
+Selecting `prepare_random` and its subphases does not count them twice.
+
+The transfers report logical elements and bytes per rank, including self
+and same-node destinations. Only node leaders receive payload. There is no
+projection transfer for a zero-byte projection. Serial preparation records
+only the local scan under `prepare_random`.
+
+Queries are part of `transition`; they do not have per-query events.
+`finish_random` measures candidate-pool release and cache cleanup.

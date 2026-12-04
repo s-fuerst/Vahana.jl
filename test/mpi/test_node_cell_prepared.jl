@@ -14,13 +14,13 @@ const keepalive = Any[]
 @testset "NodeSharedCellList shared buffer" begin
     V2 = SVector{2,Float64}
 
-    buf = Vahana._node_cell_shared_buffer(Int, 16, mpi.shmcomm)
+    buf = Vahana._allocate_shared_buffer(Int, 16, mpi.shmcomm)
     push!(keepalive, buf)
     # Every rank views rank 0's full segment, even with zero local storage.
     @test buf.values isa Vector{Int}
     @test length(buf.values) == 16
 
-    empty = Vahana._node_cell_shared_buffer(UInt64, 0, mpi.shmcomm)
+    empty = Vahana._allocate_shared_buffer(UInt64, 0, mpi.shmcomm)
     push!(keepalive, empty)
     @test isempty(empty.values)
 
@@ -33,7 +33,7 @@ const keepalive = Any[]
     @test buf.values[mpi.shmsize] == 100 * mpi.shmsize
 
     R = Vahana.NodeCellRecord{V2,Float64}
-    rbuf = Vahana._node_cell_shared_buffer(R, 4, mpi.shmcomm)
+    rbuf = Vahana._allocate_shared_buffer(R, 4, mpi.shmcomm)
     push!(keepalive, rbuf)
     @test eltype(rbuf.values) == R
     rbuf.values[1] = R(SVector(1.5, 2.5), UInt64(7), 3.5)

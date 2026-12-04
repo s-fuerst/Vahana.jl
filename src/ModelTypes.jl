@@ -468,13 +468,13 @@ register_geom_neighborhood!(
 
 """
     register_random_neighborhood!(types, name, definition)
-    register_random_neighborhood!(types, name, neighbor_type; kwargs...)
+    register_random_neighborhood!(types, name, neighbor_types; kwargs...)
 
 Register a random neighborhood under `name` and return `types`.
 
 The first form registers a `RandomNeighborhood` definition. The second
-constructs one from `neighbor_type` and the constructor keyword arguments.
-Register the candidate agent type first, and register the neighborhood
+constructs one from `neighbor_types` and the constructor keyword arguments.
+Register all candidate agent types first, and register the neighborhood
 before calling `create_model`.
 
 Neighborhood names must be unique across random and geometric neighborhoods.
@@ -495,10 +495,11 @@ function register_random_neighborhood!(
         registration.name for registration in types.geom_neighborhoods
     )) "Neighborhood $name is already registered as geometric"
 
-    agent_type = definition.neighbor_type
-    @assert agent_type in types.nodes_types (
-        "Agent type $agent_type is not registered"
-    )
+    for agent_type in definition.neighbor_types
+        @assert agent_type in types.nodes_types (
+            "Agent type $agent_type is not registered"
+        )
+    end
 
     push!(
         types.random_neighborhoods,
@@ -516,19 +517,19 @@ register_random_neighborhood!(
 function register_random_neighborhood!(
     types::ModelTypes,
     name::Symbol,
-    neighbor_type::DataType;
+    neighbor_types::Union{DataType,Tuple,AbstractVector};
     kwargs...,
 )
-    definition = RandomNeighborhood(neighbor_type; kwargs...)
+    definition = RandomNeighborhood(neighbor_types; kwargs...)
     register_random_neighborhood!(types, name, definition)
 end
 
 register_random_neighborhood!(
     name::Symbol,
-    neighbor_type::DataType;
+    neighbor_types::Union{DataType,Tuple,AbstractVector};
     kwargs...,
 ) = types -> register_random_neighborhood!(
-    types, name, neighbor_type; kwargs...,
+    types, name, neighbor_types; kwargs...,
 )
 
 

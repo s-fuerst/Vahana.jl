@@ -1,5 +1,6 @@
 """Regression tests for multi-run dashboard and vectorized reader."""
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import tempfile
@@ -16,8 +17,9 @@ from event_views import event_table_frame, event_timeline, filter_events
 from fast_reader import load_trace
 from hdf5_reader import load_instrumentation_hdf5
 from dash import no_update
+from test_fixtures import records, trace
 
-SAMPLE = Path(__file__).resolve().parents[2] / "h5" / "InstrumentationExample.h5"
+SAMPLE = trace("InstrumentationExample")
 
 
 class CellListTraceTests(unittest.TestCase):
@@ -52,6 +54,47 @@ class CellListTraceTests(unittest.TestCase):
         self.assertEqual(details.label.tolist(), ["cell_exchange"])
 
 
+class RandomNeighborhoodTraceTests(unittest.TestCase):
+    def test_select_shared_phases_without_double_counting(self):
+        def row(label, start, duration, kind="phase", payload=0):
+            return dict(label=label, start_ns=start * 1_000_000,
+                        dur_ns=duration * 1_000_000, duration_ms=duration,
+                        context="apply", caller="draw", rank=0, step=1,
+                        transition_nr=1, gc_pause_ns=0, kind=kind,
+                        send_bytes=payload, recv_bytes=payload)
+
+        phases_to_select = [
+            "random_collect_local", "random_shared_alloc",
+            "random_exchange_ids", "random_exchange_projections",
+            "random_shared_publish",
+        ]
+        self.assertTrue(set(phases_to_select + ["finish_random"]) <= set(PHASES))
+        mib = 1 << 20
+        events = pd.DataFrame([
+            row("apply_total", 0, 14), row("prepare_random", 0, 9),
+            row("random_collect_local", 0, 1), row("random_shared_alloc", 2, 2),
+            row("random_exchange_ids", 4, 2, "alltoallv", mib),
+            row("random_exchange_projections", 6, 2, "alltoallv", mib),
+            row("random_shared_publish", 8, 1), row("transition", 9, 3),
+            row("finish_random", 12, 2),
+        ])
+        data = phases(events)
+        phases_by_name = data.set_index("phase").duration_ms
+        self.assertEqual(phases_by_name["pre_transition"], 1)
+        self.assertNotIn("post_transition", phases_by_name)
+        parent_and_children = ["prepare_random"] + phases_to_select
+        result = transition_summary(
+            events, ["draw"], parent_and_children, data,
+        ).iloc[0]
+        self.assertEqual(result["Mean phase (ms)"], 9)
+        self.assertEqual(result["Apply sent (MiB)"], 2)
+        self.assertEqual(result["Apply received (MiB)"], 2)
+        children_only = transition_summary(
+            events, ["draw"], phases_to_select, data,
+        ).iloc[0]
+        self.assertEqual(children_only["Mean phase (ms)"], 8)
+
+
 class DashboardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -73,25 +116,26 @@ class DashboardTests(unittest.TestCase):
 
     def test_grouped_rank_files_and_cache_invalidation(self):
         with tempfile.TemporaryDirectory() as temporary:
-            base = Path(temporary) / "run"
-            with h5py.File(SAMPLE, "r") as source:
-                source_group = source["instrumentation"]
-                data = source_group["events"][:]
-                for rank in (0, 1, 2):
-                    part = data[data["rank"] == rank]
-                    with h5py.File(f"{base}_{rank}.h5", "w") as target:
-                        group = target.create_group("instrumentation")
-                        for key, value in source_group.attrs.items():
-                            group.attrs[key] = value
-                        group.attrs["n_events_per_rank"] = [len(part)]
-                        group.attrs["displace"] = [0]
-                        group.create_dataset("events", data=part)
+            base = Path(temporary).resolve() / "run"
+            data, attrs = records(SAMPLE)
+            for rank in (0, 1, 2):
+                part = data[data["rank"] == rank]
+                with h5py.File(f"{base}_{rank}.h5", "w") as target:
+                    group = target.create_group("instrumentation")
+                    for key, value in attrs.items():
+                        group.attrs[key] = value
+                    group.attrs["n_events_per_rank"] = [len(part)]
+                    group.attrs["displace"] = [0]
+                    group.create_dataset("events", data=part)
             _, options, _ = scan_directory(temporary)
             self.assertIn(str(base), [item["value"] for item in options])
             first = get_trace(str(base))
             self.assertEqual(len(first), len(self.events))
-            with h5py.File(f"{base}_2.h5", "a") as target:
-                target.attrs["changed"] = True
+            part = Path(f"{base}_2.h5")
+            stat = part.stat()
+            os.utime(part, ns=(stat.st_atime_ns,
+                               stat.st_mtime_ns + 10_000_000_000))
+            self.assertNotEqual(part.stat().st_mtime_ns, stat.st_mtime_ns)
             self.assertIsNot(first, get_trace(str(base)))
 
     def test_phases_and_summary(self):
@@ -168,7 +212,8 @@ class DashboardTests(unittest.TestCase):
             all_rows = controls(*args, ["transition"], "all")[0]
             step_rows = controls(*args, ["transition"], "1")[0]
             self.assertEqual(sum(r["Calls"] for r in all_rows), 2)
-            self.assertEqual(sum(r["Calls"] for r in step_rows), 1)
+            self.assertEqual(sum(r["Calls"] for r in step_rows
+                                 if r["Calls"] is not None), 1)
             phase_all = phase_rows(*args, "all")[0]
             phase_one = phase_rows(*args, "1")[0]
             self.assertEqual(next(r for r in phase_all if r["Phase"] == "transition")["Calls"], 2)
@@ -441,9 +486,16 @@ class DashboardTests(unittest.TestCase):
             result = scan(temporary, 0, str(SAMPLE), str(SAMPLE), None, None, False)
             self.assertIs(result[3], no_update)
             self.assertIs(result[4], no_update)
-            first_path, second_path = Path(temporary) / "first.h5", Path(temporary) / "second.h5"
-            shutil.copyfile(SAMPLE, first_path)
-            shutil.copyfile(SAMPLE, second_path)
+            first_path = Path(temporary).resolve() / "first.h5"
+            second_path = Path(temporary).resolve() / "second.h5"
+            data, attrs = records(SAMPLE)
+            for path in (first_path, second_path):
+                with h5py.File(path, "w") as target:
+                    group = target.create_group("instrumentation")
+                    for key, value in attrs.items():
+                        group.attrs[key] = value
+                    group.create_dataset("events", data=data)
+            temporary = str(Path(temporary).resolve())
             preferences = {"directory": temporary, "trace1": str(second_path), "trace2": str(first_path)}
             result = scan(temporary, 0, str(first_path), str(first_path), str(first_path), preferences, False)
             self.assertEqual(result[3:5], (str(second_path), str(first_path)))
@@ -501,8 +553,8 @@ class DashboardTests(unittest.TestCase):
         events_page = next(v for k, v in callbacks.items() if "events-table.data" in k)
         table, event_columns, pages, status = events_page(str(SAMPLE), str(SAMPLE), 1, names, PHASES, [0, 1, 2], "all", 0, 10, [])
         self.assertEqual(len(table), 10)
-        self.assertEqual(pages, 15)
-        self.assertIn("144", status)
+        self.assertEqual(pages, (len(self.events) + 9) // 10)
+        self.assertIn(str(len(self.events)), status)
         self.assertIsInstance(table[0]["start_rel_ms"], float)
         self.assertIsInstance(table[0]["agent_sum_ns"], str)
         self.assertAlmostEqual(table[0]["end_rel_ms"], table[0]["start_rel_ms"] + table[0]["duration_ms"])
@@ -537,7 +589,11 @@ class DashboardTests(unittest.TestCase):
         first_only, missing = timelines(str(SAMPLE), None, names, PHASES, [0, 1, 2], "all")
         self.assertTrue(first_only.data)
         self.assertIn("Select a trace", missing.layout.annotations[0].text)
-        first_ok, second_error = timelines(str(SAMPLE), "/missing.h5", names, PHASES, [0, 1, 2], "all")
+        with tempfile.TemporaryDirectory() as temporary:
+            missing_path = str(Path(temporary) / "missing.h5")
+            first_ok, second_error = timelines(
+                str(SAMPLE), missing_path, names, PHASES, [0, 1, 2], "all",
+            )
         self.assertTrue(first_ok.data)
         self.assertIn("Unable to render", second_error.layout.annotations[0].text)
         rank_rows = next(v for k, v in callbacks.items() if "rank-table.data" in k)

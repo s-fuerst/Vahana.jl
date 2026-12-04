@@ -31,6 +31,23 @@ function _show_geom_neighborhoods(io::IO, registrations)
     end
 end
 
+function _show_random_neighborhoods(io::IO, registrations)
+    if !isempty(registrations)
+        printstyled(io, "\nRandom Neighborhood(s):"; color = :cyan)
+        for registration in registrations
+            definition = registration.definition
+            print(io, "\n\t :", registration.name, " — ",
+                  Base.join(definition.neighbor_types, ", "),
+                  ", count=", definition.count,
+                  ", replace=", definition.replace,
+                  ", exclude_self=", definition.exclude_self)
+            print(io, "\n\t\tProjection: ", definition.projection_type,
+                  " | cache=", definition.cache,
+                  " | reuse_memory=", definition.reuse_memory)
+        end
+    end
+end
+
 function Base.show(io::IO, ::MIME"text/plain", model::Model)
     printstyled(io, "\nModel Name: ", model.name; color = :magenta)
 
@@ -76,6 +93,7 @@ function Base.show(io::IO, ::MIME"text/plain", model::Model)
     end
 
     _show_geom_neighborhoods(io, model.types.geom_neighborhoods)
+    _show_random_neighborhoods(io, model.types.random_neighborhoods)
 
     params = model.types.params
     if length(params) >= 1
@@ -360,6 +378,39 @@ function _show_geom_neighbors(sim, id, state, T, max, neighborstate,
     end
 end
 
+function _show_random_neighbors(sim, id, max_neighbors)
+    registrations = sim.typeinfos.random_neighborhoods
+    if !isempty(registrations)
+        printstyled("\nRandom Neighborhood(s):"; color = :cyan)
+        if !config.keep_random_cache
+            print("\n\tCall keep_random_cache(true) before apply! ",
+                  "to inspect samples.")
+        else
+            for registration in registrations
+                print("\n\t :", registration.name)
+                runtime = getfield(sim.random_neighborhoods, registration.name)
+                samples = runtime.samples
+                if samples === nothing
+                    print("\n\t\tCache retention is enabled. Run apply! with ",
+                          "this neighborhood to collect samples.")
+                elseif !haskey(samples, id)
+                    print("\n\t\tThis agent did not query this neighborhood ",
+                          "in its last apply!.")
+                else
+                    ids, _ = samples[id]
+                    shown = min(length(ids), max(0, max_neighbors))
+                    print("\n\t\tLast drawn samples: [")
+                    Base.join(stdout, Iterators.take(ids, shown), ", ")
+                    print("]")
+                    if shown < length(ids)
+                        print(" (", length(ids) - shown, " not shown)")
+                    end
+                end
+            end
+        end
+    end
+end
+
 """
     show_agent(sim, Type{T}, [id=0; max=5, neighborstate=[],
                geom_max_agents=100_000])
@@ -376,8 +427,8 @@ agent is selected).
 
 Keyword arguments:
 
-`max` controls the maximal number of edges that are shown per network
-(per direction).
+`max` limits the number of edges shown per edge type and the number of
+sampled IDs shown per random neighborhood.
 
 If a field of an agent on the source side of an edge is listed in the
 `neighborstate` vector, the value of this field will be also shown.
@@ -508,6 +559,7 @@ function show_agent(sim::Simulation,
         end
     end
     _show_geom_neighbors(sim, id, as, T, max, neighborstate, geom_max_agents)
+    _show_random_neighbors(sim, id, max)
     println()
 
     # set this back to the state at the beginning of the function

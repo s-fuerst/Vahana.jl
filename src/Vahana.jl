@@ -3,7 +3,7 @@ module Vahana
 using MPI, Metis, Requires
 import Random
 
-export enable_asserts, suppress_warnings, detect_stateless
+export enable_asserts, suppress_warnings, detect_stateless, keep_random_cache
 export set_hdf5_path, set_log_path
 export instrumentation_dashboard, instrumentation_dashboard_app
 
@@ -80,6 +80,8 @@ Base.@kwdef mutable struct VahanaConfig
     detect_stateless = false
     check_readable = true
     asserts_enabled = true
+    # Keep drawn random-neighborhood samples for inspection after apply!.
+    keep_random_cache::Bool = false
     compression_level = 3
     # compression is implemented (see HDF5.jl/new_dset), but causes a lot of
     # strange problem in combination with HDF5 Parallel. So this is disabled
@@ -91,6 +93,20 @@ Base.@kwdef mutable struct VahanaConfig
 end
 
 const config = VahanaConfig()
+
+"""
+    keep_random_cache([enable=true])
+
+Keep samples after `apply!` for REPL inspection with [`show_agent`](@ref).
+While enabled, all random neighborhoods cache queried samples, even if
+`cache=false` was passed to [`RandomNeighborhood`](@ref) or to
+[`register_random_neighborhood!`](@ref) when defining the neighborhood.
+The next preparation of the same neighborhood replaces the retained cache.
+Set the option before entering `apply!`.
+"""
+function keep_random_cache(enable::Bool=true)
+    config.keep_random_cache = enable
+end
 
 """
     suppress_warnings(suppress::Bool)
@@ -182,7 +198,6 @@ include("geom_backends/ReplicatedKDTree.jl")
 include("geom_backends/NodeSharedCellList.jl")
 
 include("RandomNeighborhood.jl")
-include("RandomMethods.jl")
 include("ModelTypes.jl")
 
 include("HDF5.jl")

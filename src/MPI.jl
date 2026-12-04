@@ -11,6 +11,47 @@ function shared_array(::Type{T}, win, rank) where T
     unsafe_wrap(Array, ptr, div(nbytes, sizeof(T)))
 end
 
+# An MPI window and this rank's typed view of its shared storage.
+struct SharedBuffer{T}
+    # MPI window owning the shared storage.
+    window::MPI.Win
+    # Typed view of rank zero's allocation.
+    values::Vector{T}
+end
+
+# Check both Julia's byte limit and MPI's size and displacement-unit limits.
+function _check_shared_window_size(::Type{T}, n::Int) where {T}
+    bytes = sizeof(T)
+    limit = min(typemax(Int), typemax(MPI.API.MPI_Aint))
+    if bytes == 0 || bytes > typemax(Cint) || n < 0 || n > limit ÷ bytes
+        throw(OverflowError("Shared window size is not representable."))
+    end
+    nothing
+end
+
+# After checking the size, collectively allocate storage on rank zero.
+function _allocate_shared_buffer(::Type{T}, n::Int, comm) where {T}
+    local_n = MPI.Comm_rank(comm) == 0 ? n : 0
+    window, _ = MPI.Win_allocate_shared(Ptr{T}, local_n, comm)
+    values = shared_array(T, window, 0)
+    MPI.API.MPI_Win_lock_all(0, window)
+    SharedBuffer(window, values)
+end
+
+function _publish_shared_windows(windows, comm)
+    foreach(MPI.Win_sync, windows)
+    MPI.Barrier(comm)
+    foreach(MPI.Win_sync, windows)
+    nothing
+end
+
+# Close the access epoch and collectively free the window.
+function _free_shared_window(window::MPI.Win)
+    MPI.API.MPI_Win_unlock_all(window)
+    MPI.free(window)
+    nothing
+end
+
 # Distributing the whole graph to the different processes.
 # 
 # This function is called from finish_init!, per default the sendmap
@@ -573,6 +614,15 @@ function _join_layout(sizes::Vector{Int64})
     counts, displacements, total
 end
 
+function _join_sizes(local_size::Int64, sim, type)
+    _inst_diag_barrier(sim, :ready_wait_join_sizes)
+    _inst_phase(sim, :join_sizes, type; kind = :allgather,
+                si = 1, ri = mpi.size,
+                sb = sizeof(Int64), rb = mpi.size * sizeof(Int64)) do
+        MPI.Allgather(local_size, mpi.comm)
+    end
+end
+
 # Join vectors distributed across MPI ranks. The local vector may be empty.
 # Every rank receives the concatenated vector in rank order.
 #
@@ -595,13 +645,7 @@ function join(vec::Vector{T}; sim = nothing, label = nothing, type = Nothing) wh
     end
 
     local_size = Int64(length(vec))
-    _inst_diag_barrier(sim, :ready_wait_join_sizes)
-    sizes = _inst_phase(sim, :join_sizes, type; kind = :allgather,
-                        si = 1, ri = mpi.size,
-                        sb = sizeof(Int64), rb = mpi.size * sizeof(Int64)) do
-        MPI.Allgather(local_size, mpi.comm)
-    end
-
+    sizes = _join_sizes(local_size, sim, type)
     counts, displacements, total = _join_layout(sizes)
     values = Vector{T}(undef, total)
     datatype = MPI.Datatype(T)

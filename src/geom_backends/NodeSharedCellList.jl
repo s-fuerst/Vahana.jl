@@ -570,64 +570,6 @@ end
 ### Shared-memory (incl. movement to)
 
 """
-    NodeCellSharedBuffer{T}
-
-Pair an MPI shared-memory window with this rank's typed view of its storage.
-"""
-struct NodeCellSharedBuffer{T}
-    # MPI window owning the shared storage.
-    window::MPI.Win
-    # Typed view of the same storage on this rank.
-    values::Vector{T}
-end
-
-"""
-    _node_cell_check_window_size(T, n)
-
-Check that the element size and the byte size of a shared window for `n`
-elements of type `T` fit Julia's and MPI's limits.
-"""
-function _node_cell_check_window_size(::Type{T}, n::Int) where {T}
-    element_bytes = sizeof(T)
-    byte_limit = min(typemax(Int), typemax(MPI.API.MPI_Aint))
-
-    # MPI.jl passes the element size as a Cint displacement unit.
-    if element_bytes > typemax(Cint) || n < 0 || n > byte_limit ÷ element_bytes
-        throw(OverflowError(
-            "Shared cell-list window size is not representable.",
-        ))
-    end
-    nothing
-end
-
-"""
-    _node_cell_shared_buffer(T, n, comm)
-
-Collectively allocate a shared buffer for `n` elements of type `T`. The
-node leader supplies the storage; all ranks obtain a typed view and open
-a window access epoch.
-"""
-function _node_cell_shared_buffer(::Type{T}, n::Int, comm) where {T}
-    local_n = mpi.shmrank == 0 ? n : 0
-    window, _ = MPI.Win_allocate_shared(Ptr{T}, local_n, comm)
-    values = shared_array(T, window, 0)
-    MPI.API.MPI_Win_lock_all(0, window)
-    NodeCellSharedBuffer(window, values)
-end
-
-"""
-    _node_cell_free_buffer(buffer)
-
-Close the access epoch and collectively free the shared MPI window.
-"""
-function _node_cell_free_buffer(buffer::NodeCellSharedBuffer)
-    MPI.API.MPI_Win_unlock_all(buffer.window)
-    MPI.free(buffer.window)
-    nothing
-end
-
-
-"""
     _node_cell_place!(records, offsets, cell_keys, recv_headers,
                       recv_records, cell_counts, lo, hi, record_start,
                       index_start)
@@ -694,9 +636,9 @@ cells, followed by a final sentinel.
 """
 struct NodeCellDensePrepared{R}
     # Neighbor records in cell order.
-    records::NodeCellSharedBuffer{R}
+    records::SharedBuffer{R}
     # One offset per cell, followed by a final sentinel.
-    offsets::NodeCellSharedBuffer{Int}
+    offsets::SharedBuffer{Int}
 end
 
 """
@@ -707,11 +649,11 @@ one offset per key, and a final sentinel.
 """
 struct NodeCellSparsePrepared{R}
     # Neighbor records in cell order.
-    records::NodeCellSharedBuffer{R}
+    records::SharedBuffer{R}
     # Sorted keys of occupied cells.
-    keys::NodeCellSharedBuffer{UInt64}
+    keys::SharedBuffer{UInt64}
     # One offset per key, followed by a final sentinel.
-    offsets::NodeCellSharedBuffer{Int}
+    offsets::SharedBuffer{Int}
 end
 
 """
@@ -821,15 +763,15 @@ function _node_cell_build_prepared(
 
     # 3. Allocate the shared arrays collectively, in the same order.
     records, offsets, cell_keys = _inst_phase(sim, :cell_shared_alloc) do
-        _node_cell_check_window_size(R, nrecords)
-        _node_cell_check_window_size(Int, noffsets)
+        _check_shared_window_size(R, nrecords)
+        _check_shared_window_size(Int, noffsets)
         if sparse
-            _node_cell_check_window_size(UInt64, nkeys)
+            _check_shared_window_size(UInt64, nkeys)
         end
-        records = _node_cell_shared_buffer(R, nrecords, comm)
-        offsets = _node_cell_shared_buffer(Int, noffsets, comm)
+        records = _allocate_shared_buffer(R, nrecords, comm)
+        offsets = _allocate_shared_buffer(Int, noffsets, comm)
         cell_keys = if sparse
-            _node_cell_shared_buffer(UInt64, nkeys, comm)
+            _allocate_shared_buffer(UInt64, nkeys, comm)
         end
 
         (records, offsets, cell_keys)
@@ -854,9 +796,7 @@ function _node_cell_build_prepared(
         (records.window, offsets.window, cell_keys.window)
     end
     _inst_phase(sim, :cell_publish) do
-        foreach(MPI.Win_sync, windows)
-        MPI.Barrier(comm)
-        foreach(MPI.Win_sync, windows)
+        _publish_shared_windows(windows, comm)
     end
 
     if cell_keys === nothing
@@ -980,10 +920,10 @@ on all ranks of the node.
 """
 function geom_release!(sim, runtime::NodeCellRuntime)
     prepared = runtime.prepared
-    _node_cell_free_buffer(prepared.records)
-    _node_cell_free_buffer(prepared.offsets)
+    _free_shared_window(prepared.records.window)
+    _free_shared_window(prepared.offsets.window)
     if prepared isa NodeCellSparsePrepared
-        _node_cell_free_buffer(prepared.keys)
+        _free_shared_window(prepared.keys.window)
     end
     nothing
 end

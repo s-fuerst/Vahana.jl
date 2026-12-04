@@ -13,6 +13,7 @@ cd -- "$test_dir"
 tests=(
     mpi/test_agentstate.jl
     mpi/test_node_cell_multinode.jl
+    mpi/test_random_neighborhood.jl
 )
 
 for test_file in "${tests[@]}"; do

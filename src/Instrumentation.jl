@@ -94,10 +94,12 @@ end
 
     # --- RandomNeighborhood ---
     EL_prepare_random
-    EL_random_before_request
-    EL_random_request_exchange
-    EL_random_reply_exchange
-    EL_random_after_reply
+    EL_random_collect_local
+    EL_random_shared_alloc
+    EL_random_exchange_ids
+    EL_random_exchange_projections
+    EL_random_shared_publish
+    EL_finish_random
 
     # --- Test-only (test/instrumentation_smoke.jl) ---
     # EL_bench
@@ -193,11 +195,13 @@ const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
     :cell_shared_alloc                  => EL_cell_shared_alloc,
     :cell_index_fill                    => EL_cell_index_fill,
     :cell_publish                       => EL_cell_publish,
-    :prepare_random          => EL_prepare_random,
-    :random_before_request   => EL_random_before_request,
-    :random_request_exchange => EL_random_request_exchange,
-    :random_reply_exchange   => EL_random_reply_exchange,
-    :random_after_reply      => EL_random_after_reply,
+    :prepare_random              => EL_prepare_random,
+    :random_collect_local        => EL_random_collect_local,
+    :random_shared_alloc         => EL_random_shared_alloc,
+    :random_exchange_ids         => EL_random_exchange_ids,
+    :random_exchange_projections => EL_random_exchange_projections,
+    :random_shared_publish       => EL_random_shared_publish,
+    :finish_random               => EL_finish_random,
 )
 
 # Per-agent timing accumulator used only when diagnostic instrumentation is

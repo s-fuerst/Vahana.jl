@@ -31,4 +31,10 @@ disable the development reloader. The command also accepts `--host` and
 `--port`. See [CONCEPT.md](CONCEPT.md) for measurement semantics, caching,
 legacy-file behavior and limitations.
 
-Run tests from this directory with `.venv/bin/python -m unittest`.
+Run tests with `.venv/bin/python run_tests.py`. The runner invokes `mpiexecjl`
+with three local ranks and the repository's Julia project, generates both traces
+once in a temporary directory, and removes them after the suite. Julia, MPI.jl's
+`mpiexecjl`, and the dashboard Python dependencies must be installed. Run with
+`--split` to convert generated shared traces to rank-split files before testing;
+natively rank-split traces are used unchanged. Override `JULIA`, `MPIEXECJL`,
+or `VAHANA_PROJECT` if needed.
