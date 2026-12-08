@@ -1,6 +1,4 @@
-export geom_neighbors, geom_neighbors_iter
-export geom_neighborstates, geom_neighborstates_iter
-export geom_neighborids, geom_neighborids_iter
+export geom_neighbors, geom_neighborstates, geom_neighborids
 
 # Return a typed iterator over exact results in the requested mode:
 # Val(:id), Val(:projection), or Val(:pair). The iterator must have the
@@ -28,124 +26,63 @@ function geom_results end
 end
 
 """
-    geom_neighborids_iter(sim, id, name)
-
-Iterate over the IDs of neighbors of agent `id` in the geometric
-neighborhood `name`.
-
-If no neighbors are found, the result is an empty iterator.
-
-Use this function only inside an `apply!` callback, with `name` included
-in the `neighborhoods` argument of that `apply!` call. The result order
-is unspecified.
-
-# See also
-[`geom_neighborstates_iter`](@ref), [`geom_neighbors_iter`](@ref),
-[`geom_neighborids`](@ref), [`geom_neighborstates`](@ref),
-[`geom_neighbors`](@ref), [`apply!`](@ref).
-"""
-@inline geom_neighborids_iter(sim, id, name::Symbol) =
-    _geom_query_iter(sim, id, name, Val(:id))
-
-"""
-    geom_neighborstates_iter(sim, id, name)
-
-Iterate over the projected states of neighbors of agent `id` in the
-geometric neighborhood `name`.
-
-If no neighbors are found, the result is an empty iterator.
-
-Use this function only inside an `apply!` callback, with `name` included
-in the `neighborhoods` argument of that `apply!` call. The result order
-is unspecified.
-
-# See also
-[`geom_neighborids_iter`](@ref), [`geom_neighbors_iter`](@ref),
-[`geom_neighborids`](@ref), [`geom_neighborstates`](@ref),
-[`geom_neighbors`](@ref), [`apply!`](@ref).
-"""
-@inline geom_neighborstates_iter(sim, id, name::Symbol) =
-    _geom_query_iter(sim, id, name, Val(:projection))
-
-"""
-    geom_neighbors_iter(sim, id, name)
-
-Iterate over `(neighbor_id, projection)` pairs for agent `id` in the
-geometric neighborhood `name`.
-
-If no neighbors are found, the result is an empty iterator.
-
-Use this function only inside an `apply!` callback, with `name` included
-in the `neighborhoods` argument of that `apply!` call. The result order
-is unspecified.
-
-# See also
-[`geom_neighborids_iter`](@ref), [`geom_neighborstates_iter`](@ref),
-[`geom_neighborids`](@ref), [`geom_neighborstates`](@ref),
-[`geom_neighbors`](@ref), [`apply!`](@ref).
-"""
-@inline geom_neighbors_iter(sim, id, name::Symbol) =
-    _geom_query_iter(sim, id, name, Val(:pair))
-
-"""
     geom_neighborids(sim, id, name)
 
-Return a vector containing the IDs of neighbors of agent `id` in the
-geometric neighborhood `name`.
+Iterate over the IDs of neighbors of agent `id` in the geometric
+neighborhood `name`. If no neighbors are found, the iterator is empty.
 
-If no neighbors are found, the result is an empty vector.
+Call this function from a transition function passed to `apply!` and
+include `name` in the `neighborhoods` argument to `apply!`.
 
-Use this function only inside an `apply!` callback, with `name` included
-in the `neighborhoods` argument of that `apply!` call. The result order
-is unspecified.
+The iterator is only valid until the transition function returns.
+If you need the results later, call `collect` before returning.
+Result order is unspecified.
 
-# See also
-[`geom_neighborids_iter`](@ref), [`geom_neighborstates_iter`](@ref),
-[`geom_neighbors_iter`](@ref), [`geom_neighborstates`](@ref),
-[`geom_neighbors`](@ref), [`apply!`](@ref).
+See also [`geom_neighborstates`](@ref), [`geom_neighbors`](@ref),
+and [`apply!`](@ref).
 """
 @inline geom_neighborids(sim, id, name::Symbol) =
-    collect(geom_neighborids_iter(sim, id, name))
+    _geom_query_iter(sim, id, name, Val(:id))
 
 """
     geom_neighborstates(sim, id, name)
 
-Return a vector containing the projected states of neighbors of agent `id`
-in the geometric neighborhood `name`.
+Iterate over the projected states of neighbors of agent `id` in the
+geometric neighborhood `name`. If no neighbors are found, the iterator
+is empty.
 
-If no neighbors are found, the result is an empty vector.
+Call this function from a transition function passed to `apply!` and
+include `name` in the `neighborhoods` argument to `apply!`.
 
-Use this function only inside an `apply!` callback, with `name` included
-in the `neighborhoods` argument of that `apply!` call. The result order
-is unspecified.
+The iterator is only valid until the transition function returns.
+If you need the results later, call `collect` before returning.
+Result order is unspecified.
 
-# See also
-[`geom_neighborids_iter`](@ref), [`geom_neighborstates_iter`](@ref),
-[`geom_neighbors_iter`](@ref), [`geom_neighborids`](@ref),
-[`geom_neighbors`](@ref), [`apply!`](@ref).
+See also [`geom_neighborids`](@ref), [`geom_neighbors`](@ref),
+and [`apply!`](@ref).
 """
 @inline geom_neighborstates(sim, id, name::Symbol) =
-    collect(geom_neighborstates_iter(sim, id, name))
+    _geom_query_iter(sim, id, name, Val(:projection))
 
 """
     geom_neighbors(sim, id, name)
 
-Return a vector containing `(neighbor_id, projection)` pairs for agent `id`
-in the geometric neighborhood `name`.
+Iterate over `(neighbor_id, projection)` pairs for agent `id` in the
+geometric neighborhood `name`. If no neighbors are found, the iterator
+is empty.
 
-If no neighbors are found, the result is an empty vector.
+Call this function from a transition function passed to `apply!` and
+include `name` in the `neighborhoods` argument to `apply!`.
 
-Use this function only inside an `apply!` callback, with `name` included
-in the `neighborhoods` argument of that `apply!` call. The result order
-is unspecified.
+The iterator is only valid until the transition function returns.
+If you need the results later, call `collect` before returning.
+Result order is unspecified.
 
-# See also
-[`geom_neighborids_iter`](@ref), [`geom_neighborstates_iter`](@ref),
-[`geom_neighbors_iter`](@ref), [`geom_neighborids`](@ref),
-[`geom_neighborstates`](@ref), [`apply!`](@ref).
+See also [`geom_neighborids`](@ref), [`geom_neighborstates`](@ref),
+and [`apply!`](@ref).
 """
 @inline geom_neighbors(sim, id, name::Symbol) =
-    collect(geom_neighbors_iter(sim, id, name))
+    _geom_query_iter(sim, id, name, Val(:pair))
 
 # Optional helpers for backend preparation; not part of the backend contract.
 

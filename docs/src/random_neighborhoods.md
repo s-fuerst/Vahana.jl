@@ -41,18 +41,25 @@ registering the neighborhood. The option has no effect in serial runs.
 
 ## Query a sample
 
-List the registered name in the `neighborhoods` argument to `apply!` and use
-the caller's ID in the query. Queries draw locally and do not involve MPI.
-By default every query draws a new sample. Pass `cache=true` when defining
-the neighborhood to reuse the first sample per caller until `apply!` ends.
-With a fixed seed, results depend on query order (the order of first queries
-when caching is enabled).
+List the registered name in the `neighborhoods` argument to `apply!` and
+query with the caller's ID from the transition function. Queries and
+iteration do not communicate via MPI. The iterator is only valid until
+the transition function returns. If you need the results later, call
+`collect` before returning.
+
+Without caching, use the iterator once. Random draws occur as you
+iterate, so stopping early draws fewer neighbors. With a fixed seed,
+the results depend on the order in which the iterators are advanced.
+
+With `cache=true`, the first query for a caller draws a complete sample.
+The ID, projection, and pair queries for that caller share it until
+`apply!` ends. With a fixed seed, the results depend on the order of
+those first queries.
 
 Without caching, separate calls to [`random_neighborids`](@ref) and
-[`random_neighborstates`](@ref) draw separate samples; their entries need not
-correspond. Use [`random_neighbors`](@ref) or [`random_neighbors_iter`](@ref)
-for matching ID and projection pairs from one draw. For a zero-byte
-projection, query only IDs.
+[`random_neighborstates`](@ref) draw separate samples. Use
+[`random_neighbors`](@ref) to get matching IDs and projections from
+the same draw.
 
 ## Inspect the last draw in the REPL
 
@@ -68,6 +75,5 @@ RandomNeighborhood
 register_random_neighborhood!
 random_neighborids
 random_neighborstates
-random_neighbors_iter
 random_neighbors
 ```

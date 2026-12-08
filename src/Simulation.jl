@@ -1,7 +1,6 @@
 import Base.deepcopy
 import Logging.with_logger
 import Graphs.nv
-import NearestNeighbors.KDTree
 using DataFrames
 export create_model
 export create_simulation, finish_simulation!, copy_simulation

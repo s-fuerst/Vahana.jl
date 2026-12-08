@@ -300,11 +300,11 @@ register_global!(name, init_value::T) where T =
 
 """
     register_geom_neighborhood!(
-        types, name, definition; backend=ReplicatedKDTree(),
+        types, name, definition; backend=NodeSharedCellList(),
     )
     register_geom_neighborhood!(
         types, name, space, query_types, neighbor_types;
-        backend=ReplicatedKDTree(), kwargs...,
+        backend=NodeSharedCellList(), kwargs...,
     )
 
 Register a geometric neighborhood under the symbol `name` and return `types`.
@@ -316,7 +316,7 @@ types first, and register the neighborhood before calling
 [`create_model`](@ref).
 
 The optional `backend` selects the search implementation and defaults to
-[`ReplicatedKDTree`](@ref). It can be specified with either form.
+[`NodeSharedCellList`](@ref). It can be specified with either form.
 
 In the second form, `position_func` maps an agent state to its position and
 defaults to `state -> state.pos`. The optional `neighbor_filter` selects
@@ -328,11 +328,9 @@ value returned by a query. It defaults to `identity`. If a common concrete
 projection result type cannot be inferred, it can be specified with
 `project_type`.
 
-The optional `cell_size` sets the target cell width for cell-based search.
-By default, it is set to `radius`, or to `1` for a zero-radius grid
-neighborhood. The optional `weight` sets a relative partitioning weight
-and does not change query results. It defaults to `1.0`. These options are
-passed to the [`GeometricNeighborhood`](@ref) constructor.
+The optional `weight` sets a relative partitioning weight and does not
+change query results. It defaults to `1.0`. To scale the target cell
+width, pass `backend=NodeSharedCellList(cell_size_factor=...)`.
 
 A pipeable version of `register_geom_neighborhood!` is also available,
 enabling the construction of a Model via a sequence of `register_*`
@@ -345,7 +343,7 @@ function register_geom_neighborhood!(
     types::ModelTypes,
     name::Symbol,
     definition::T;
-    backend::GeometricBackend=ReplicatedKDTree(),
+    backend::GeometricBackend=NodeSharedCellList(),
 ) where {T<:GeometricNeighborhood}
     @assert !(name in (registration.name for registration in types.geom_neighborhoods)) (
         "Geometric neighborhood $name is already registered"
@@ -447,7 +445,7 @@ function register_geom_neighborhood!(
     space::GeometricSpace,
     query_types,
     neighbor_types;
-    backend::GeometricBackend=ReplicatedKDTree(),
+    backend::GeometricBackend=NodeSharedCellList(),
     kwargs...,
 )
     definition = GeometricNeighborhood(

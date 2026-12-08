@@ -3,6 +3,8 @@ using Vahana
 using MPI
 using StaticArrays
 
+include("../node_cell_fixtures.jl")
+
 enable_asserts(true)
 suppress_warnings(true)
 
@@ -86,6 +88,21 @@ end
         (Dict{UInt64,Vector{R}}(), Dict{UInt64,Vector{R}}())
     end
 
+    function prefix_cells(rank, nranks, rec, ::Type{R}) where {R}
+        a = Dict{UInt64,Vector{R}}()
+        b = Dict{UInt64,Vector{R}}()
+        if rank == 1
+            for i in 1:2048
+                a[UInt64(3 * (i - 1))] = [rec(rank, i)]
+            end
+        end
+        if rank == nranks
+            b[UInt64(0)] = [rec(rank, 10_000)]
+            b[UInt64(65_540)] = [rec(rank, 10_001)]
+        end
+        (a, b)
+    end
+
     # Ground truth straight from the fixtures, independent of the
     # functions under test: per owner, each key's records in receive
     # order (sender rank, then contributing type). Both layouts share
@@ -157,7 +174,7 @@ end
             layout, cuts, NTuple{2,Int64}[],
         )
         (a, b) = cellfn(mpi.rank + 1, mpi.size, rec, R)
-        packed = Vahana._node_cell_pack_local(cuts, [a, b])
+        packed = node_cell_fixture_pack(cuts, [a, b])
         (records, offsets, cell_keys) =
             expected_index(cellfn, cell_max, rec, R, layout)
 
@@ -172,9 +189,33 @@ end
             @test prepared isa Vahana.NodeCellSparsePrepared
             @test prepared.records.values == records
             @test prepared.keys.values == cell_keys
-            @test prepared.offsets.values == offsets
+            @test prepared.offsets.values[1:length(offsets)] == offsets
+            shift = prepared.prefix_shift
+            @test (shift >= 0) == (length(cell_keys) >= 1024)
+            if shift >= 0
+                last_bucket = Int(cell_max >> shift)
+                starts = [
+                    searchsortedfirst(cell_keys, UInt64(bucket) << shift)
+                    for bucket in 0:last_bucket
+                ]
+                push!(starts, length(cell_keys) + 1)
+                tail = (length(offsets) + 1):length(prepared.offsets.values)
+                @test prepared.offsets.values[tail] == starts
+            else
+                @test length(prepared.offsets.values) == length(offsets)
+            end
+            for key in (UInt64(0), UInt64(1), cell_max >> 1, cell_max)
+                slot = searchsortedfirst(cell_keys, key)
+                hit = slot <= length(cell_keys) && cell_keys[slot] == key
+                expected = if hit
+                    offsets[slot]:(offsets[slot + 1] - 1)
+                else
+                    1:0
+                end
+                @test Vahana._node_cell_record_range(prepared, key) == expected
+            end
         end
-        @test prepared.offsets.values[end] == length(records) + 1
+        @test prepared.offsets.values[length(offsets)] == length(records) + 1
     end
 
     scenarios = (
@@ -182,6 +223,7 @@ end
         (shared_cells, UInt64(9)),
         (small_cells, UInt64(2)),
         (empty_cells, UInt64(9)),
+        (prefix_cells, UInt64(65_540)),
     )
 
     @testset "with projection" begin

@@ -36,7 +36,7 @@ const multinode_cell_model = let
         filter = empty_snapshot ? (_ -> false) : nothing
         definition = GeometricNeighborhood(
             multinode_cell_space, Q, B;
-            radius=1, cell_size=1, neighbor_filter=filter, project=b -> b.pos,
+            radius=1, neighbor_filter=filter, project=b -> b.pos,
         )
         register_geom_neighborhood!(
             types, name, definition;
@@ -88,8 +88,8 @@ end
                   (empty_snapshot ? 0 : (state.pos[1] == 1 ? 4 : 2))
             @test length(runtime.prepared.records.values) ==
                   (empty_snapshot ? 0 : length(reference))
-            @test sort(geom_neighbors(sim, id, name); by=first) ==
-                  sort(expected; by=first)
+            actual = collect(geom_neighbors(sim, id, name))
+            @test sort(actual; by=first) == sort(expected; by=first)
             nothing
         end
         @test sort(seen) == sort(query_ids)

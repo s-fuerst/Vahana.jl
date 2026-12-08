@@ -81,7 +81,7 @@ class HDF5ReaderTests(unittest.TestCase):
         fast = load_trace(NEIGHBORHOODS)
         self.assertEqual(old["label"].tolist(), fast["label"].tolist())
         self.assertEqual(set(fast["rank"]), {0, 1, 2})
-        self.assertEqual(set(fast["transition_nr"]), set(range(1, 7)))
+        self.assertEqual(set(fast["transition_nr"]), set(range(1, 6)))
         cell = {
             "cell_collect_pack", "cell_exchange", "cell_index_plan",
             "cell_shared_alloc", "cell_index_fill", "cell_publish",
@@ -91,8 +91,6 @@ class HDF5ReaderTests(unittest.TestCase):
             "random_exchange_ids", "random_shared_publish",
         }
         families = {
-            "kd_query": ("prepare_spatial", {"spatial_collect",
-                                            "spatial_kdtree"}),
             "dense_query": ("prepare_spatial", cell),
             "sparse_query": ("prepare_spatial", cell),
             "auto_query": ("prepare_spatial", cell | {"cell_layout_select"}),
@@ -115,8 +113,6 @@ class HDF5ReaderTests(unittest.TestCase):
                                   else "finish_spatial", labels)
                     if caller == "random_ids":
                         self.assertNotIn("random_exchange_projections", labels)
-                    if caller == "kd_query":
-                        self.assertTrue(cell.isdisjoint(labels))
                     if caller in ("dense_query", "sparse_query"):
                         self.assertNotIn("cell_layout_select", labels)
                     nr = int(local.transition_nr.iloc[0])

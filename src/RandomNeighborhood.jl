@@ -1,6 +1,5 @@
 export RandomNeighborhood
-export random_neighbors, random_neighbors_iter
-export random_neighborids, random_neighborstates
+export random_neighbors, random_neighborids, random_neighborstates
 
 import StatsBase: sample
 
@@ -38,8 +37,7 @@ sampling order, not necessarily after changing the rank count or agent
 partitioning. For MPI runs, use distinct seeds on different ranks.
 
 Before callbacks, each MPI node receives one shared pool of eligible IDs
-and projections. Filtering and projection run on the owning rank. For a
-zero-byte projection, only IDs are gathered and `project` is not called.
+and projections. Filtering and projection run on the owning rank.
 
 Each query draws locally. With `cache=true`, the first sample per caller
 is reused until the end of `apply!`; otherwise every query draws again.
@@ -140,91 +138,113 @@ function RandomNeighborhood(
     )
 end
 
+# Select lazy pool indices or indices into the shared cached sample.
+@inline function _random_iter_sources(runtime, id, name)
+    if runtime.samples === nothing
+        prepared = runtime.prepared
+        @mayassert prepared !== nothing """
+        Random neighborhood $name was not prepared for this apply! call.
+        """
+        definition = runtime.registration.definition
+        plan = _random_draw_plan(definition, prepared, id)
+        mode = if plan.draws > 1 && !definition.replace
+            _RandomShuffle
+        else
+            _RandomDirect
+        end
+        indices = _RandomPoolIndices(
+            runtime.rng, plan.eligible, plan.draws, plan.self, mode,
+        )
+        ids, projections = prepared.pool
+        (indices, ids, projections)
+    else
+        ids, projections = _random_sample(runtime, id, name)
+        draws = length(ids)
+        indices = _RandomPoolIndices(
+            runtime.rng, draws, draws, 0, _RandomCached,
+        )
+        (indices, ids, projections)
+    end
+end
+
 """
     random_neighborids(sim, id, name)
 
-Return the IDs of neighbors selected for agent `id` by the random
-neighborhood `name`.
+Iterate over sampled neighbor IDs. If no neighbors are sampled, the
+iterator is empty.
 
-Use the caller's `id` inside an `apply!` callback, with `name` included
-in `neighborhoods`. Each query draws a new sample unless caching was
-enabled by the definition's `cache` argument or [`keep_random_cache`](@ref).
-Do not modify the returned vector; subsequent queries may reuse it.
+Call this function from a transition function passed to `apply!` and
+include `name` in the `neighborhoods` argument to `apply!`.
 
-Use [`random_neighbors_iter`](@ref) or [`random_neighbors`](@ref) for
-matching IDs and projections from a single draw.
+The iterator is only valid until the transition function returns.
+If you need the results later, call `collect` before returning.
+
+Without caching, use the iterator once. Random draws occur as you
+iterate, so stopping early draws fewer neighbors. With caching, the
+queries for IDs, projections, and pairs share the same sample.
+
+See also [`random_neighborstates`](@ref), [`random_neighbors`](@ref),
+and [`apply!`](@ref).
 """
-function random_neighborids(sim, id, name::Symbol)
+@inline function random_neighborids(sim, id, name::Symbol)
     runtime = getfield(sim.random_neighborhoods, name)
-    ids, _ = _random_sample(runtime, id, name)
-    ids
+    indices, ids, _ = _random_iter_sources(runtime, id, name)
+    Base.Generator(i -> ids[i], indices)
 end
 
 """
     random_neighborstates(sim, id, name)
 
-Return the projections of neighbors selected for agent `id` by the
-random neighborhood `name`.
+Iterate over sampled neighbor projections. If no neighbors are sampled,
+the iterator is empty.
 
-Use the caller's `id` inside an `apply!` callback, with `name` included
-in `neighborhoods`. Do not modify the returned vector; it can be reused
-when caching is enabled. Without caching, this query draws independently
-of a call to [`random_neighborids`](@ref).
+Call this function from a transition function passed to `apply!` and
+include `name` in the `neighborhoods` argument to `apply!`.
 
-If the projection type has zero size, use [`random_neighborids`](@ref)
-instead; this function throws an `ArgumentError`.
+The iterator is only valid until the transition function returns.
+If you need the results later, call `collect` before returning.
 
-See also [`RandomNeighborhood`](@ref), [`random_neighbors_iter`](@ref),
-[`random_neighbors`](@ref), and [`random_neighborids`](@ref).
+Without caching, use the iterator once. Random draws occur as you
+iterate, so stopping early draws fewer neighbors. With caching, the
+queries for IDs, projections, and pairs share the same sample.
+
+See also [`random_neighborids`](@ref), [`random_neighbors`](@ref),
+and [`apply!`](@ref).
 """
-function random_neighborstates(sim, id, name::Symbol)
+@inline function random_neighborstates(sim, id, name::Symbol)
     runtime = getfield(sim.random_neighborhoods, name)
-    _random_require_projection(runtime)
-    _, projections = _random_sample(runtime, id, name)
-    projections
-end
-
-"""
-    random_neighbors_iter(sim, id, name)
-
-Iterate over `(neighbor_id, projection)` pairs selected for agent `id`
-by the random neighborhood `name`.
-
-Use the caller's `id` inside an `apply!` callback, with `name` included
-in `neighborhoods`. IDs and projections come from the same sample, even
-when caching is disabled. If the projection
-type has zero size, use [`random_neighborids`](@ref) instead; this
-function throws an `ArgumentError`.
-
-See also [`RandomNeighborhood`](@ref), [`random_neighbors`](@ref),
-[`random_neighborids`](@ref), and [`random_neighborstates`](@ref).
-"""
-function random_neighbors_iter(sim, id, name::Symbol)
-    runtime = getfield(sim.random_neighborhoods, name)
-    _random_require_projection(runtime)
-    ids, projections = _random_sample(runtime, id, name)
-    zip(ids, projections)
+    _random_check_projection_avail(runtime)
+    indices, _, projections = _random_iter_sources(runtime, id, name)
+    states = projections::Vector
+    Base.Generator(i -> states[i], indices)
 end
 
 """
     random_neighbors(sim, id, name)
 
-Return a vector of `(neighbor_id, projection)` pairs selected for agent
-`id` by the random neighborhood `name`.
+Iterate over sampled `(neighbor_id, projection)` pairs. Both values in
+a pair come from the same draw. If no neighbors are sampled, the iterator
+is empty.
 
-Use the caller's `id` inside an `apply!` callback, with `name` included
-in `neighborhoods`. All pairs come from one sample. The returned vector
-is a new allocation; use [`random_neighbors_iter`](@ref) to iterate
-without collecting it.
+Call this function from a transition function passed to `apply!` and
+include `name` in the `neighborhoods` argument to `apply!`.
 
-If the projection type has zero size, use [`random_neighborids`](@ref)
-instead; this function throws an `ArgumentError`.
+The iterator is only valid until the transition function returns.
+If you need the results later, call `collect` before returning.
 
-See also [`RandomNeighborhood`](@ref), [`random_neighborids`](@ref), and
-[`random_neighborstates`](@ref).
+Without caching, use the iterator once. Random draws occur as you
+iterate, so stopping early draws fewer neighbors. With caching, the
+queries for IDs, projections, and pairs share the same sample.
+
+See also [`random_neighborids`](@ref), [`random_neighborstates`](@ref),
+and [`apply!`](@ref).
 """
-function random_neighbors(sim, id, name::Symbol)
-    collect(random_neighbors_iter(sim, id, name))
+@inline function random_neighbors(sim, id, name::Symbol)
+    runtime = getfield(sim.random_neighborhoods, name)
+    _random_check_projection_avail(runtime)
+    indices, ids, projections = _random_iter_sources(runtime, id, name)
+    states = projections::Vector
+    Base.Generator(i -> (ids[i], states[i]), indices)
 end
 
 # Registration and simulation state
@@ -565,12 +585,12 @@ _free_retained_storage!(::Nothing) = nothing
 # Sampling
 
 """
-    _random_require_projection(runtime)
+    _random_check_projection_avail(runtime)
 
 Throw an `ArgumentError` for a zero-byte projection. Call before sampling
 so an invalid query cannot advance the RNG or populate the sample cache.
 """
-@inline function _random_require_projection(
+@inline function _random_check_projection_avail(
     ::RandomNeighborhoodRuntime{D,R,P},
 ) where {D,R,P}
     if sizeof(P) == 0
@@ -660,6 +680,110 @@ function _random_self_ordinal(ids, id, rank_offsets)
             index = lo - 1 + searchsortedfirst(@view(ids[lo:hi]), id)
             index <= hi && ids[index] == id ? index : 0
         end
+    end
+end
+
+# Determine the draw count without advancing the RNG.
+@inline function _random_draw_plan(definition, prepared, id)
+    ids, _ = prepared.pool
+    self = if definition.exclude_self
+        _random_self_ordinal(ids, id, prepared.rank_offsets)
+    else
+        0
+    end
+
+    eligible = length(ids) - (self != 0)
+    draws = if definition.replace && eligible > 0
+        definition.count
+    else
+        min(definition.count, eligible)
+    end
+
+    (; eligible, draws, self)
+end
+
+# Map an eligible ordinal to the pool, skipping the caller's slot.
+@inline function _random_pool_index(ordinal::Int, self::Int)
+    ordinal + (self != 0 && ordinal >= self)
+end
+
+@enum _RandomIndexMode::UInt8 begin
+    _RandomDirect
+    _RandomShuffle
+    _RandomCached
+end
+
+struct _RandomPoolIndices{R}
+    # Simulation-local random generator.
+    rng::R
+    # Number of eligible pool slots.
+    eligible::Int
+    # Number of indices this iterator yields.
+    draws::Int
+    # Pool slot to skip, or zero if none is excluded.
+    self::Int
+    # How indices are produced.
+    mode::_RandomIndexMode
+end
+
+struct _RandomIndexState
+    # Number of indices still to yield.
+    remaining::Int
+    # Number of active slots in the eligible range.
+    active::Int
+    # Virtual slot swaps, allocated only for shuffle mode.
+    swaps::Union{Nothing,Dict{Int,Int}}
+end
+
+Base.length(indices::_RandomPoolIndices) = indices.draws
+Base.isempty(indices::_RandomPoolIndices) = indices.draws == 0
+Base.eltype(::Type{<:_RandomPoolIndices}) = Int
+
+# Remove one slot from the virtual active array.
+@inline function _random_take_slot!(swaps, slot, active)
+    chosen = get(swaps, slot, slot)
+    if slot != active
+        swaps[slot] = get(swaps, active, active)
+    end
+    delete!(swaps, active)
+    chosen
+end
+
+@inline function Base.iterate(indices::_RandomPoolIndices)
+    swaps = if indices.mode === _RandomShuffle
+        Dict{Int,Int}()
+    else
+        nothing
+    end
+    state = _RandomIndexState(indices.draws, indices.eligible, swaps)
+    iterate(indices, state)
+end
+
+@inline function Base.iterate(
+    indices::_RandomPoolIndices, state::_RandomIndexState,
+)
+    if state.remaining == 0
+        nothing
+    else
+        active = state.active
+        swaps = state.swaps
+
+        index, next_active = if indices.mode === _RandomCached
+            (indices.draws - state.remaining + 1, active)
+        else
+            slot = rand(indices.rng, 1:active)
+            chosen, next_active = if swaps === nothing
+                (slot, active)
+            else
+                (_random_take_slot!(swaps, slot, active), active - 1)
+            end
+            (_random_pool_index(chosen, indices.self), next_active)
+        end
+
+        next_state = _RandomIndexState(
+            state.remaining - 1, next_active, swaps,
+        )
+        (index, next_state)
     end
 end
 

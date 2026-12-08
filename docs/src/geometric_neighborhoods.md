@@ -40,8 +40,6 @@ types |> register_geom_neighborhood!(
   `project=identity`, that value is the whole neighbor state. The projection
   must have a common concrete `isbits` type. Supply `project_type` if it
   cannot be inferred.
-- `cell_size` is the target cell width for cell-based search. It defaults
-  to `radius`, or to `1` for a zero-radius grid neighborhood.
 - `weight` is a relative partitioning weight; it does not change results.
 
 ## Query during a transition
@@ -49,20 +47,18 @@ types |> register_geom_neighborhood!(
 Pass a symbol or a vector of symbols as `neighborhoods` to [`apply!`](@ref).
 All MPI ranks must select the same neighborhoods in the same order.
 
-The neighbor snapshot is prepared before the transition callbacks run.
-Queries and iteration do not communicate via MPI. Use the iterators within
-the current transition, and do not rely on the order of the results.
+The neighbor snapshot is prepared before the transition functions run.
+Queries and iteration do not communicate via MPI. The iterator is only
+valid until the transition function returns. If you need the results
+later, call `collect` before returning. Result order is unspecified.
 
-| Collect into a vector | Iterate | Result element |
-|:--|:--|:--|
-| `geom_neighborids(sim, id, name)` | `geom_neighborids_iter(sim, id, name)` | Neighbor ID |
-| `geom_neighborstates(sim, id, name)` | `geom_neighborstates_iter(sim, id, name)` | Projected neighbor state |
-| `geom_neighbors(sim, id, name)` | `geom_neighbors_iter(sim, id, name)` | `(neighbor_id, projection)` |
+| Query | Result element |
+|:--|:--|
+| `geom_neighborids(sim, id, name)` | Neighbor ID |
+| `geom_neighborstates(sim, id, name)` | Projected neighbor state |
+| `geom_neighbors(sim, id, name)` | `(neighbor_id, projection)` |
 
 ```@docs
-geom_neighborids_iter
-geom_neighborstates_iter
-geom_neighbors_iter
 geom_neighborids
 geom_neighborstates
 geom_neighbors
@@ -86,7 +82,7 @@ collecting the results into a vector:
 
 ```julia
 apply!(sim, Walker, Walker, []; neighborhoods=:nearby) do _, id, sim
-    for (neighbor_id, position) in geom_neighbors_iter(sim, id, :nearby)
+    for (neighbor_id, position) in geom_neighbors(sim, id, :nearby)
         # Use the neighbor's ID and position here.
     end
     nothing
@@ -130,20 +126,33 @@ geom_displacement
 geom_distance
 ```
 
-## Search backends
+## Cell-list backend
 
-`ReplicatedKDTree(; leafsize=25, reorder=true)` is the default backend.
-It replicates the search data on each MPI rank and supports all three
-metrics. Its index converts coordinates to `Float64`; rounding, especially
-for large integers or points near the radius boundary, can make results
-differ from calculations in the original coordinate type.
-
-`NodeSharedCellList` shares its cell index and neighbor records among MPI
+`NodeSharedCellList()` is the default search backend. It shares its cell
+index and neighbor records among MPI
 ranks on the same node. It supports all three metrics and both space types.
 Use a positive radius in continuous space; grid neighborhoods may use
 radius zero to find other agents at the same position.
 
+To scale the target cell width, set `cell_size_factor` on the backend:
+
+```julia
+types |> register_geom_neighborhood!(
+    :nearby, space, QueryAgent, NeighborAgent;
+    radius=1.0, backend=NodeSharedCellList(cell_size_factor=0.5),
+)
+```
+
+The factor defaults to `1`. The target width is `radius * cell_size_factor`,
+or `cell_size_factor` for a zero-radius grid neighborhood. To migrate a
+previous absolute `cell_size`, divide it by the radius (or by `1` for a
+zero-radius grid neighborhood). For continuous spaces the backend can
+enlarge the cells to avoid extra stencil offsets. Set
+`adjust_cell_size=false` on the backend to disable this adjustment.
+
+When migrating from the removed replicated KD-tree backend, omit the
+`backend` keyword to use the default cell list.
+
 ```@docs
-ReplicatedKDTree
 NodeSharedCellList
 ```

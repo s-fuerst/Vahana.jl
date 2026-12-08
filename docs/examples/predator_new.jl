@@ -294,7 +294,7 @@ finish_init!(ppsim)
 function move_imp(state, id, sim, params, geom, EdgeType) 
     e = state.energy - params.loss_per_turn
     if e > 0
-        cells = geom_neighborstates(sim, id, geom)
+        cells = collect(geom_neighborstates(sim, id, geom))
         newpos = if isempty(cells)
             move_vec = rand([       (-1,0), 
                              (0,-1), (0,0), (0,1),
@@ -322,7 +322,7 @@ end;
 # function move(state::Prey, id, sim) 
 #     e = state.energy - param(sim, :prey).loss_per_turn
 #     if e > 0
-#         cells = geom_neighborstates(sim, id, :grass)
+#         cells = collect(geom_neighborstates(sim, id, :grass))
 #         newpos = if isempty(cells)
 #             move_vec = rand([       (-1,0), 
 #                              (0,-1), (0,0), (0,1),

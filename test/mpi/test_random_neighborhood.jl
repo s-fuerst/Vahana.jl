@@ -1,6 +1,5 @@
 using MPI
 using Random
-using StatsBase: sample
 using Test
 using Vahana
 
@@ -125,8 +124,7 @@ end
     values = [(v, -v) for v in Int16[10, 20, 22]]
     @test length(ids) == length(values)
     names = (:fresh, :cached, :ids, :empty)
-    rng = MersenneTwister(100 + mpi.rank)
-    next_slots() = sample(rng, eachindex(ids), 5; replace=true)
+    projections = Dict(zip(ids, values))
     for _ in 1:2
         seen = AgentID[]
         windows = MPI.Win[]
@@ -147,26 +145,41 @@ end
             @test runtimes.fresh.prepared.pool == (ids, values)
             @test runtimes.cached.prepared.pool == (ids, values)
             @test runtimes.ids.prepared.pool == (ids, nothing)
-            @test isempty(random_neighbors(sim, id, :empty))
+            @test isempty(collect(random_neighbors(sim, id, :empty)))
             @test isempty(runtimes.cached.samples)
 
+            rng = runtimes.fresh.rng
             for _ in 1:2
-                drawn = random_neighborids(sim, id, :fresh)
-                expected = ids[next_slots()]
-                @test drawn == expected
-                push!(retained, (drawn, expected))
-                @test random_neighborstates(sim, id, :fresh) ==
-                    values[next_slots()]
-                @test collect(random_neighbors_iter(sim, id, :fresh)) ==
-                    [(ids[i], values[i]) for i in next_slots()]
+                initial_rng = copy(rng)
+                neighbors = random_neighborids(sim, id, :fresh)
+                @test rng == initial_rng
+                drawn = collect(neighbors)
+                @test length(drawn) == 5
+                @test all(other -> haskey(projections, other), drawn)
+                @test rng != initial_rng
+
+                copy!(rng, initial_rng)
+                states = collect(random_neighborstates(sim, id, :fresh))
+                @test states == [projections[other] for other in drawn]
+                copy!(rng, initial_rng)
+                pairs = collect(random_neighbors(sim, id, :fresh))
+                @test pairs == collect(zip(drawn, states))
+                push!(retained, (drawn, first.(pairs)))
             end
-            cached = random_neighborids(sim, id, :cached)
-            @test random_neighborids(sim, id, :cached) === cached
-            @test Set(random_neighbors(sim, id, :cached)) ==
-                Set(zip(ids, values))
-            ids_only = random_neighborids(sim, id, :ids)
+            cached = collect(random_neighborids(sim, id, :cached))
+            cached_ids, cached_states = runtimes.cached.samples[id]
+            @test cached == cached_ids
+            @test collect(random_neighborids(sim, id, :cached)) == cached
+            @test collect(random_neighborstates(sim, id, :cached)) ==
+                cached_states
+            pairs = collect(random_neighbors(sim, id, :cached))
+            @test pairs == collect(zip(cached, cached_states))
+            @test Set(pairs) == Set(zip(ids, values))
+
+            ids_only = collect(random_neighborids(sim, id, :ids))
             @test sort(ids_only) == ids
-            @test random_neighborids(sim, id, :ids) === ids_only
+            @test collect(random_neighborids(sim, id, :ids)) == ids_only
+            @test first(runtimes.ids.samples[id]) == ids_only
             @test_throws ArgumentError random_neighborstates(sim, id, :ids)
             nothing
         end
@@ -182,10 +195,10 @@ end
 
     all_pairs = Set(zip(ids, values))
     apply!(sim, T, [], []; neighborhoods=(:cached, :with_self)) do _, id, sim
-        pairs = random_neighbors(sim, id, :cached)
+        pairs = collect(random_neighbors(sim, id, :cached))
         @test length(pairs) == length(ids) - Int(id in ids)
         @test Set(pairs) == Set(pair for pair in all_pairs if pair[1] != id)
-        @test Set(random_neighbors(sim, id, :with_self)) == all_pairs
+        @test Set(collect(random_neighbors(sim, id, :with_self))) == all_pairs
         nothing
     end
     enable_instrumentation(true, false)
@@ -262,7 +275,8 @@ end
             ids, values = runtime.prepared.pool
             @test length(ids) == length(expected)
             @test sort(values) == expected
-            @test sort(random_neighborstates(sim, id, :grow)) == expected
+            states = collect(random_neighborstates(sim, id, :grow))
+            @test sort(states) == expected
             nothing
         end
         @test runtime.prepared === nothing
@@ -292,7 +306,8 @@ end
     shared_random_test_limit[] = 1
     apply!(copied, SharedRandomTestCaller, [], [];
            neighborhoods=:grow) do _, id, sim
-        @test random_neighborstates(sim, id, :grow) == fill(Int16(1), mpi.size)
+        @test collect(random_neighborstates(sim, id, :grow)) ==
+            fill(Int16(1), mpi.size)
         nothing
     end
     if mpi.active
@@ -355,17 +370,18 @@ end
         else
             @test prepared.rank_offsets === nothing
         end
-        pairs = random_neighbors(sim, id, :multiple)
+        pairs = collect(random_neighbors(sim, id, :multiple))
         @test length(pairs) == length(candidates) - Int(haskey(candidates, id))
         @test Dict(pairs) == Dict(k => v for (k, v) in candidates if k != id)
 
-        ids = random_neighborids(sim, id, :multiple_ids)
+        ids = collect(random_neighborids(sim, id, :multiple_ids))
         @test length(ids) == length(candidates)
         @test Set(ids) == Set(ordered_ids)
-        @test random_neighborids(sim, id, :multiple_ids) === ids
-        ids_only = sim.random_neighborhoods.multiple_ids.prepared
-        @test ids_only.pool[2] === nothing
-        @test ids_only.rank_offsets === nothing
+        @test collect(random_neighborids(sim, id, :multiple_ids)) == ids
+        ids_only = sim.random_neighborhoods.multiple_ids
+        @test first(ids_only.samples[id]) == ids
+        @test ids_only.prepared.pool[2] === nothing
+        @test ids_only.prepared.rank_offsets === nothing
         nothing
     end
     @test Set(seen) == Set(expected_callers)

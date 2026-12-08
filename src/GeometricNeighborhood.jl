@@ -4,7 +4,7 @@ export GeometricNeighborhood
     GeometricNeighborhood(
         space, query_types, neighbor_types;
         position_func=state -> state.pos, neighbor_filter=nothing,
-        radius=1, cell_size=nothing, project=identity,
+        radius=1, project=identity,
         project_type=nothing, weight=1.0,
     )
 
@@ -27,16 +27,14 @@ value returned by a query. It defaults to `identity`. If a common concrete
 projection result type cannot be inferred, it can be specified with
 `project_type`.
 
-The optional `cell_size` sets the target cell width for cell-based search.
-By default, it is set to `radius`, or to `1` for a zero-radius grid
-neighborhood. The optional `weight` sets a relative partitioning weight
-and does not change query results. It defaults to `1.0`.
+The optional `weight` sets a relative partitioning weight and does not
+change query results. It defaults to `1.0`.
 
 Register the definition with [`register_geom_neighborhood!`](@ref) before
 creating the model.
 
 See also [`GridSpace`](@ref), [`ContinuousSpace`](@ref),
-[`ReplicatedKDTree`](@ref) and [`NodeSharedCellList`](@ref).
+and [`NodeSharedCellList`](@ref).
 """
 struct GeometricNeighborhood{
     S<:GeometricSpace,
@@ -56,8 +54,6 @@ struct GeometricNeighborhood{
     neighbor_filter::NF
     # Maximum distance at which a neighbor matches.
     radius::Float64
-    # Target cell width for cell-based search and partitioning.
-    cell_size::Float64
     # Maps an eligible neighbor's state to the value returned by a query.
     project::P
     # Explicit projection result type; nothing lets registration infer it.
@@ -120,7 +116,6 @@ function GeometricNeighborhood(
     position_func::Function=state -> state.pos,
     neighbor_filter::Union{Nothing,Function}=nothing,
     radius::Real=1,
-    cell_size::Union{Nothing,Real}=nothing,
     project::Function=identity,
     project_type::Union{Nothing,DataType}=nothing,
     weight::Real=1.0,
@@ -129,27 +124,13 @@ function GeometricNeighborhood(
     neighbor_types = applicable(iterate, neighbor_types) ? neighbor_types :
         [ neighbor_types ]
 
-    search_radius = Float64(radius)
-    width = if cell_size !== nothing
-        explicit_width = Float64(cell_size)
-        if !(isfinite(explicit_width) && explicit_width > 0)
-            throw(ArgumentError("cell_size must be finite and positive."))
-        end
-        explicit_width
-    elseif space isa GridSpace && search_radius == 0
-        1.0
-    else
-        search_radius
-    end
-
     GeometricNeighborhood(
         space,
         position_func,
         query_types,
         neighbor_types,
         neighbor_filter,
-        search_radius,
-        width,
+        Float64(radius),
         project,
         project_type,
         Float64(weight),

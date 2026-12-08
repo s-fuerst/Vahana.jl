@@ -182,7 +182,8 @@ const random_apply_model = ModelTypes() |>
         @test Set(random_neighborids(sim, id, :sample)) ==
             Set(other for (other, value) in agents if value in (4, 6))
         @test Set(keys(runtime.samples)) == Set([selected])
-        @test random_neighbors(sim, id, :self) == fill((id, Int16(2)), 3)
+        @test collect(random_neighbors(sim, id, :self)) ==
+              fill((id, Int16(2)), 3)
         nothing
     end
     @test seen == Set([selected])
@@ -199,14 +200,13 @@ const random_apply_model = ModelTypes() |>
         expected = Set(
             other for (other, value) in agents if other != id && iseven(value)
         )
-        ids = random_neighborids(sim, id, :sample)
-        states = random_neighborstates(sim, id, :sample)
+        ids = collect(random_neighborids(sim, id, :sample))
+        states = collect(random_neighborstates(sim, id, :sample))
         @test length(ids) == length(expected)
         @test Set(ids) == expected
         @test states == Int16[agents[other] for other in ids]
         pairs = collect(zip(ids, states))
-        @test collect(random_neighbors_iter(sim, id, :sample)) == pairs
-        @test random_neighbors(sim, id, :sample) == pairs
+        @test collect(random_neighbors(sim, id, :sample)) == pairs
         for name in (:zero, :empty)
             @test isempty(random_neighborids(sim, id, name))
             @test isempty(random_neighborstates(sim, id, name))
@@ -266,8 +266,8 @@ const random_query_model = ModelTypes() |>
     cached = sim.random_neighborhoods.cached
     rng = MersenneTwister(random_query_seed)
     cached_rng = MersenneTwister(random_query_seed)
-    slots = eachindex(eligible_ids)
-    next_slots(rng) = sample(rng, slots, 5; replace=true)
+    slots = 1:length(eligible_ids)
+    next_slots(rng) = [rand(rng, slots) for _ in 1:5]
     rng_preview(rng) = rand(copy(rng), UInt64, 4)
 
     for _ in 1:2
@@ -280,20 +280,27 @@ const random_query_model = ModelTypes() |>
             @test rng_preview(cached.rng) == rng_preview(cached_rng)
             if id == first(callers)
                 @test isempty(cached.samples)
-                @test random_neighborids(sim, id, :fresh) ==
+                ids_iter = random_neighborids(sim, id, :fresh)
+                @test length(ids_iter) == 5
+                @test !isempty(ids_iter)
+                @test rng_preview(fresh.rng) == rng_preview(rng)
+                @test first(ids_iter) == eligible_ids[rand(rng, slots)]
+                @test rng_preview(fresh.rng) == rng_preview(rng)
+                @test collect(random_neighborids(sim, id, :fresh)) ==
                     eligible_ids[next_slots(rng)]
-                @test random_neighborstates(sim, id, :fresh) ==
+                @test collect(random_neighborstates(sim, id, :fresh)) ==
                     values[next_slots(rng)]
-                @test collect(random_neighbors_iter(sim, id, :fresh)) ==
+                @test collect(random_neighbors(sim, id, :fresh)) ==
                     [(eligible_ids[i], values[i]) for i in next_slots(rng)]
-                @test random_neighbors(sim, id, :fresh) ==
-                    [(eligible_ids[i], values[i]) for i in next_slots(rng)]
-                selected = next_slots(cached_rng)
-                ids = random_neighborids(sim, id, :cached)
+
+                selected = sample(cached_rng, slots, 5; replace=true)
+                ids = collect(random_neighborids(sim, id, :cached))
+                states = collect(random_neighborstates(sim, id, :cached))
                 @test ids == eligible_ids[selected]
-                @test random_neighborstates(sim, id, :cached) ==
-                    values[selected]
-                @test random_neighborids(sim, id, :cached) === ids
+                @test states == values[selected]
+                @test collect(random_neighbors(sim, id, :cached)) ==
+                    collect(zip(ids, states))
+                @test collect(random_neighborids(sim, id, :cached)) == ids
             end
             @test rng_preview(fresh.rng) == rng_preview(rng)
             @test rng_preview(cached.rng) == rng_preview(cached_rng)
@@ -319,7 +326,7 @@ const random_query_model = ModelTypes() |>
         @test Set(random_neighborids(sim, id, :ids_only)) == Set(agents[[6, 8]])
         @test runtime.samples[id][2] === nothing
         @test_throws ArgumentError random_neighborstates(sim, id, :ids_only)
-        @test_throws ArgumentError random_neighbors_iter(sim, id, :ids_only)
+        @test_throws ArgumentError random_neighbors(sim, id, :ids_only)
         nothing
     end
     @test seen == [agents[2]]
@@ -359,9 +366,9 @@ end
 
         apply!(sim, T, [], []; neighborhoods=:fresh) do _, id, sim
             if id == caller
-                ids = random_neighborids(sim, id, :fresh)
+                ids = collect(random_neighborids(sim, id, :fresh))
                 @test length(ids) == 5
-                @test random_neighborids(sim, id, :fresh) === ids
+                @test collect(random_neighborids(sim, id, :fresh)) == ids
             end
             nothing
         end

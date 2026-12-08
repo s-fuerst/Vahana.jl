@@ -10,15 +10,13 @@ function cell_query_oracle(records, id, pos, definition)
 end
 
 function cell_query_check_forms(sim, id, name, expected)
-    ids = first.(expected)
-    states = sort(last.(expected))
-    @test sort(geom_neighbors(sim, id, name); by=first) == expected
-    @test sort(collect(geom_neighbors_iter(sim, id, name)); by=first) ==
-          expected
-    @test sort(geom_neighborids(sim, id, name)) == ids
-    @test sort(collect(geom_neighborids_iter(sim, id, name))) == ids
-    @test sort(geom_neighborstates(sim, id, name)) == states
-    @test sort(collect(geom_neighborstates_iter(sim, id, name))) == states
+    pairs = collect(geom_neighbors(sim, id, name))
+    ids = collect(geom_neighborids(sim, id, name))
+    states = collect(geom_neighborstates(sim, id, name))
+
+    @test sort!(pairs; by=first) == expected
+    @test sort!(ids) == first.(expected)
+    @test sort!(states) == sort(last.(expected))
 end
 
 const cell_query_multiple_types_model = let
@@ -70,10 +68,10 @@ end
     end
 end
 
-function cell_query_continuous_definition(domain, width, radius)
+function cell_query_continuous_definition(domain, radius)
     GeometricNeighborhood(
         domain, B, B; position_func=cell_query_test_position,
-        cell_size=width, radius, project=projection,
+        radius, project=projection,
     )
 end
 
@@ -83,8 +81,10 @@ const cell_query_continuous_cases = let
         (; name=Symbol(metric, "_", width, "_", layout),
            definition=cell_query_continuous_definition(
                ContinuousSpace(bounds; periodic=(true, false), metric),
-               width, 2.0,
-           ), backend=NodeSharedCellList(cell_index=layout))
+               2.0,
+           ), backend=NodeSharedCellList(
+               cell_index=layout, cell_size_factor=width / 2.0,
+           ))
         for metric in (:euclidean, :manhattan, :chebyshev)
         for width in (0.5, 2.0, 4.0)
         for layout in (:dense, :sparse, :auto)
@@ -93,8 +93,10 @@ const cell_query_continuous_cases = let
     for (name, radius) in ((:short, 0.75), (:long, 3.0))
         push!(cases, (;
             name, definition=cell_query_continuous_definition(
-                domain, 2.0, radius,
-            ), backend=NodeSharedCellList(cell_index=:dense),
+                domain, radius,
+            ), backend=NodeSharedCellList(
+                cell_index=:dense, cell_size_factor=2.0 / radius,
+            ),
         ))
     end
     cases
@@ -105,11 +107,6 @@ const cell_query_continuous_model = let
     for (; name, definition, backend) in cell_query_continuous_cases
         register_geom_neighborhood!(types, name, definition; backend)
     end
-    base = only(filter(c -> c.name === Symbol("euclidean_2.0_dense"),
-                       cell_query_continuous_cases))
-    register_geom_neighborhood!(
-        types, :kd, base.definition; backend=ReplicatedKDTree(),
-    )
     create_model(types, "GeomCellContinuousRegressionModel")
 end
 
@@ -128,18 +125,16 @@ end
 
         runtimes = sim.geom_neighborhoods
         base = getproperty(runtimes, Symbol("euclidean_2.0_dense"))
-        @test runtimes.short.static_data.geometry == base.static_data.geometry
-        @test runtimes.long.static_data.geometry == base.static_data.geometry
+        @test base.static_data.geometry.cell_counts == (3, 3)
+        @test runtimes.short.static_data.geometry.cell_counts == (4, 4)
+        @test runtimes.long.static_data.geometry.cell_counts == (4, 4)
         @test length(runtimes.short.static_data.stencil) <
               length(runtimes.long.static_data.stencil)
 
         for (; name, definition) in cell_query_continuous_cases
             @testset "$name" begin
                 seen = Set{AgentID}()
-                use_kd = definition.space.metric isa Euclidean &&
-                         definition.radius == 2.0
-                neighborhoods = use_kd ? (name, :kd) : name
-                apply!(sim, B, B, []; neighborhoods) do state, id, sim
+                apply!(sim, B, B, []; neighborhoods=name) do state, id, sim
                     push!(seen, id)
                     pos = cell_query_test_position(state)
                     expected = cell_query_oracle(records, id, pos, definition)
@@ -155,11 +150,6 @@ end
                         @test length(expected) == nhits
                     end
                     cell_query_check_forms(sim, id, name, expected)
-                    if use_kd
-                        cell_query_check_forms(sim, id, :kd, expected)
-                        @test sort(geom_neighbors(sim, id, name); by=first) ==
-                              sort(geom_neighbors(sim, id, :kd); by=first)
-                    end
                     nothing
                 end
                 @test seen == Set(first.(records))
@@ -181,9 +171,11 @@ const cell_query_boundary_cases = let
            definition=GeometricNeighborhood(
                ContinuousSpace(((-1.0, 1.0),); metric),
                B, B; position_func=cell_query_line_position,
-               radius=cell_query_round_radius, cell_size=0.22,
-               project=projection,
-           ), layout)
+               radius=cell_query_round_radius, project=projection,
+           ), backend=NodeSharedCellList(
+               cell_index=layout,
+               cell_size_factor=0.22 / cell_query_round_radius,
+           ))
         for metric in (:euclidean, :manhattan, :chebyshev)
         for layout in (:dense, :sparse)
     ]
@@ -191,8 +183,10 @@ const cell_query_boundary_cases = let
     full = [
         (; name=Symbol(:full_, layout), definition=GeometricNeighborhood(
                domain, B, B; position_func=cell_query_line_position,
-               radius=2.0, cell_size=0.5, project=projection,
-           ), layout)
+               radius=2.0, project=projection,
+           ), backend=NodeSharedCellList(
+               cell_index=layout, cell_size_factor=0.25,
+           ))
         for layout in (:dense, :sparse, :auto)
     ]
     vcat(rounded, full)
@@ -200,10 +194,9 @@ end
 
 const cell_query_boundary_model = let
     types = geom_test_types() |> register_agenttype!(B)
-    for (; name, definition, layout) in cell_query_boundary_cases
+    for (; name, definition, backend) in cell_query_boundary_cases
         register_geom_neighborhood!(
-            types, name, definition;
-            backend=NodeSharedCellList(cell_index=layout),
+            types, name, definition; backend,
         )
     end
     create_model(types, "GeomCellBoundaryRegressionModel")
@@ -249,26 +242,24 @@ const cell_query_small_grid_cases = let
            definition=GeometricNeighborhood(
                GridSpace(bounds; periodic=true, metric),
                CellQueryGridAgent, CellQueryGridAgent;
-               radius, cell_size=2, project=a -> a.pos,
-           ), layout)
+               radius, project=a -> a.pos,
+           ), backend=NodeSharedCellList(
+               cell_index=layout, cell_size_factor=factor,
+           ))
         for metric in (:euclidean, :manhattan, :chebyshev)
-        for (suffix, radius, layout) in ((:zero, 0.0, :dense),
-                                         (:subunit, 0.75, :sparse))
+        for (suffix, radius, layout, factor) in (
+            (:zero, 0.0, :dense, 2.0), (:subunit, 0.75, :sparse, 2.0 / 0.75),
+        )
     ]
 end
 
 const cell_query_small_grid_model = let
     types = register_agenttype!(ModelTypes(), CellQueryGridAgent)
-    for (; name, definition, layout) in cell_query_small_grid_cases
+    for (; name, definition, backend) in cell_query_small_grid_cases
         register_geom_neighborhood!(
-            types, name, definition;
-            backend=NodeSharedCellList(cell_index=layout),
+            types, name, definition; backend,
         )
     end
-    definition = first(cell_query_small_grid_cases).definition
-    register_geom_neighborhood!(
-        types, :kd_zero, definition; backend=ReplicatedKDTree(),
-    )
     create_model(types, "GeomCellSmallGridRegressionModel")
 end
 
@@ -285,18 +276,13 @@ end
 
         for (; name, definition) in cell_query_small_grid_cases
             @testset "$name" begin
-                use_kd = name === :euclidean_zero
-                neighborhoods = use_kd ? (name, :kd_zero) : name
                 seen = Set{AgentID}()
-                apply!(sim, T, T, []; neighborhoods) do state, id, sim
+                apply!(sim, T, T, []; neighborhoods=name) do state, id, sim
                     push!(seen, id)
                     expected = cell_query_oracle(records, id, state.pos,
                                                  definition)
                     @test length(expected) == (state.pos == (0, 0) ? 1 : 0)
                     cell_query_check_forms(sim, id, name, expected)
-                    if use_kd
-                        cell_query_check_forms(sim, id, :kd_zero, expected)
-                    end
                     nothing
                 end
                 @test seen == Set(first.(records))
@@ -307,9 +293,9 @@ end
 end
 
 const cell_query_adaptive_definition = GeometricNeighborhood(
-    ContinuousSpace(((0.0, 514.0), (0.0, 512.0))),
+    ContinuousSpace(((0.0, 2004.0), (0.0, 2002.0))),
     A, B; position_func=cell_query_test_position,
-    radius=2.0, cell_size=2.0, project=projection,
+    radius=2.0, project=projection,
 )
 
 const cell_query_adaptive_model = let
@@ -324,19 +310,18 @@ const cell_query_adaptive_model = let
 end
 
 const cell_query_typed_forms = (
-    (geom_neighborids, geom_neighborids_iter, AgentID),
-    (geom_neighborstates, geom_neighborstates_iter,
-     NamedTuple{(:x,),Tuple{Float64}}),
-    (geom_neighbors, geom_neighbors_iter,
-     Tuple{AgentID,NamedTuple{(:x,),Tuple{Float64}}}),
+    (geom_neighborids, AgentID),
+    (geom_neighborstates, NamedTuple{(:x,),Tuple{Float64}}),
+    (geom_neighbors, Tuple{AgentID,NamedTuple{(:x,),Tuple{Float64}}}),
 )
 
 function cell_query_check_storage(iter, runtime, has_hits)
     @test iter isa Vahana.NodeCellQuery
     @test iter.prepared === runtime.prepared
     @test iter.stencil === runtime.static_data.stencil
+    @test iter.runs === nothing || iter.runs === runtime.static_data.runs
     @test all(fieldnames(typeof(iter))) do field
-        field in (:prepared, :stencil) || isbits(getfield(iter, field))
+        field in (:prepared, :stencil, :runs) || isbits(getfield(iter, field))
     end
     item = iterate(iter)
     if has_hits
@@ -350,8 +335,8 @@ end
     if mpi.size == 1
         definition = cell_query_adaptive_definition
         observed = Dict{Tuple{Symbol,Int,Int},Type}()
-        # 257 × 256 cells exceed the unconditional dense limit.
-        dense_count = cld(257 * 256, 4)
+        # 1001 × 1000 cells exceed the unconditional dense limit.
+        dense_count = cld(1001 * 1000, 2)
         for (nneighbors, names) in ((0, (:dense, :sparse, :auto)),
                                     (1, (:auto,)), (dense_count, (:auto,)))
             sim = create_simulation(cell_query_adaptive_model)
@@ -376,24 +361,22 @@ end
                         @test length(runtime.prepared.records.values) ==
                               nneighbors
                         counts = runtime.static_data.geometry.cell_counts
-                        @test counts == (257, 256)
+                        @test counts == (1001, 1000)
                         expected = cell_query_oracle(
                             records, id, cell_query_test_position(a),
                             definition,
                         )
                         @test length(expected) == min(nneighbors, 3)
                         cell_query_check_forms(sim, id, name, expected)
-                        for (i, (eager, lazy, T)) in
+                        for (i, (search, T)) in
                             enumerate(cell_query_typed_forms)
-                            values = @inferred cell_query_call(
-                                eager, sim, id, query,
-                            )
                             iter = if name === :auto
-                                cell_query_call(lazy, sim, id, query)
+                                cell_query_call(search, sim, id, query)
                             else
-                                @inferred cell_query_call(lazy, sim, id, query)
+                                @inferred cell_query_call(
+                                    search, sim, id, query,
+                                )
                             end
-                            @test values isa Vector{T}
                             @test eltype(iter) === T
                             @test collect(iter) isa Vector{T}
                             cell_query_check_storage(iter, runtime,
@@ -410,12 +393,12 @@ end
         end
 
         sim = create_simulation(cell_query_adaptive_model)
-        for (i, (_, lazy, _)) in enumerate(cell_query_typed_forms)
+        for (i, (search, _)) in enumerate(cell_query_typed_forms)
             dense = observed[(:dense, 0, i)]
             sparse = observed[(:sparse, 0, i)]
             @test observed[(:auto, 0, i)] === observed[(:auto, 1, i)] === sparse
             @test observed[(:auto, dense_count, i)] === dense
-            sig = Tuple{typeof(lazy),typeof(sim),AgentID,Val{:auto}}
+            sig = Tuple{typeof(search),typeof(sim),AgentID,Val{:auto}}
             inferred = only(Base.return_types(cell_query_call, sig))
             @test inferred === Union{dense,sparse}
         end

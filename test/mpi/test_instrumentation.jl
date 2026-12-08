@@ -359,24 +359,9 @@ end
 
         records = filter(e -> e.transition_nr == transition_nr,
                          sim4.instrumentation.events)
-        for label in (Vahana.EL_spatial_collect, Vahana.EL_spatial_kdtree)
-            @test count(e -> e.label == label && etype(e) == nameof(A1), records) == 1
-        end
-        @test !any(e -> e.label == Vahana.EL_spatial_cached, records)
-
-        for label in (Vahana.EL_join_spatial_poss, Vahana.EL_join_spatial_ids,
-                      Vahana.EL_join_spatial_edges)
-            event = only(filter(e -> e.label == label, records))
-            @test !has_comm(event)
-            @test event.kind == Vahana.EK_phase
-        end
-
-        transfers = filter(e -> e.label == Vahana.EL_join_values &&
-                                etype(e) == nameof(A1), records)
-        @test length(transfers) == 3
-        for event in transfers
-            @test has_comm(event)
-            @test event.send_bytes == event.send_items * sizeof(Int64)
+        for label in (Vahana.EL_prepare_spatial, Vahana.EL_cell_collect_pack,
+                      Vahana.EL_cell_index_fill, Vahana.EL_cell_publish)
+            @test count(e -> e.label == label, records) == 1
         end
     end
 
@@ -433,7 +418,7 @@ end
 
 @testset "NodeSharedCellList aggregate build events" begin
     spatial = GeometricNeighborhood(
-        GridSpace([(0, 100_000)]), A2, A1; position_func=a -> (a.x,),
+        GridSpace([(0, 1_000_000)]), A2, A1; position_func=a -> (a.x,),
     )
     types = register_agenttype!(ModelTypes(), A1)
     register_agenttype!(types, A2)

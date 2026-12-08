@@ -24,9 +24,10 @@ function _show_geom_neighborhoods(io::IO, registrations)
             print(io, "\n\t :", registration.name, " — ",
                   nameof(typeof(space)), " (",
                   Base.join(space.bounds, " x "), ", ",
-                  nameof(typeof(space.metric)), "), radius=", definition.radius)
+                  nameof(typeof(space.metric)), ")")
             print(io, "\n\t\tQuery: ", Base.join(definition.query_types, ", "),
-                  " | Neighbors: ", Base.join(definition.neighbor_types, ", "))
+                  " | Neighbors: ", Base.join(definition.neighbor_types, ", "),
+                  " | Radius: ", definition.radius)
         end
     end
 end

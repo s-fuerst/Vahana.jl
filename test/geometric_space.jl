@@ -326,6 +326,10 @@ end
             unit_space, (-eps(T) / T(4),)
         ) === SVector{1,T}(0)
     end
+
+    shifted_space = ContinuousSpace([(-1.0, 1.0)]; periodic=true)
+    interior = eps(Float64) / 8
+    @test geom_wrap(shifted_space, (interior,)) === SVector(interior)
 end
 
 @testset "Continuous period validation" begin
@@ -403,6 +407,10 @@ end
         @test geom_move(
             mixed_space, (9.0, 9.0), (4.0, 2.0)
         ) === SVector(1.0, 10.0)
+
+        @test geom_move(
+            mixed_space, SVector(4.0f0, 9.0f0), (4.0, 2.0)
+        ) === SVector(6.0f0, 10.0f0)
     end
 
     @testset "Preconditions and rounding diagnostic" begin
@@ -660,6 +668,16 @@ end
                     periodic_space, (T(to),), (T(from),)
                 ) == SVector(Float64(-expected))
             end
+        end
+
+        for (from, to, expected) in (
+            (0.0, 10.0, 0.0),
+            (10.0, 0.0, -0.0),
+            (0.0, -0.0, -0.0),
+        )
+            @test geom_displacement(
+                periodic_space, (from,), (to,)
+            ) === SVector(expected)
         end
     end
 

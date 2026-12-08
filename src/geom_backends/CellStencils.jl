@@ -161,14 +161,15 @@ axis. Keep the bounds exact for both reach and gap calculations.
 """
 function _continuous_axis_bounds(
     geometry::ContinuousCellGeometry, axis::Int,
+    cells::Int64=geometry.cell_counts[axis],
 )
     lo = geometry.lower[axis]
     hi = geometry.upper[axis]
-    width = geometry.widths[axis]
-    cells = geometry.cell_counts[axis]
+    extent = hi - lo
+    width = cells == geometry.cell_counts[axis] ?
+        geometry.widths[axis] : extent / cells
 
     exact(x) = Rational{BigInt}(x)
-    extent = hi - lo
     exact_extent = exact(hi) - exact(lo)
     exact_width = exact(width)
     ideal_width = exact_extent / cells
@@ -205,6 +206,39 @@ function _continuous_axis_reach(
     span = distance_limit / bounds.ideal_width + 2 * bounds.cell_error
     max_offset = periodic ? cells ÷ 2 : cells - 1
     min(max_offset, floor(Int64, min(span, max_offset)) + 1)
+end
+
+"""
+Reduce the cell count on each axis until its conservative stencil reach
+fits the reach implied by the requested cell size.
+"""
+function _adjust_continuous_cell_geometry(
+    geometry::ContinuousCellGeometry{N}, space::ContinuousSpace{N},
+    cell_size::Float64, radius::Float64,
+) where {N}
+    target_reach = max(1.0, ceil(radius / cell_size))
+    component_limit = _continuous_component_limit(space.metric, radius)
+
+    counts = ntuple(Val(N)) do axis
+        cells = geometry.cell_counts[axis]
+        periodic = geometry.periodic[axis]
+        while _continuous_axis_reach(
+            _continuous_axis_bounds(geometry, axis, cells),
+            cells, periodic, component_limit,
+        ) > target_reach
+            cells -= 1
+        end
+        cells
+    end
+
+    widths = map(
+        (lo, hi, cells) -> (hi - lo) / cells,
+        geometry.lower, geometry.upper, counts,
+    )
+    ContinuousCellGeometry(
+        geometry.lower, geometry.upper, widths, counts,
+        geometry.periodic, _max_cell_id(counts),
+    )
 end
 
 """

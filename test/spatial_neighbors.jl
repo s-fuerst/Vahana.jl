@@ -115,7 +115,7 @@ end
 function spatial_test_connect!(sim, query_type, neighbor_type, ::Val{name}) where {name}
     read = unique([query_type, neighbor_type])
     apply!(sim, query_type, read, Neighbor; neighborhoods=name) do _, id, sim
-        for neighbor_id in geom_neighborids_iter(sim, id, name)
+        for neighbor_id in geom_neighborids(sim, id, name)
             add_edge!(sim, neighbor_id, id, Neighbor())
         end
         nothing
@@ -203,19 +203,12 @@ end
 
     apply!(sim, AgentWithPosTo, [AgentWithPosTo, AgentWithPosFrom], [];
            neighborhoods=:grid_zero) do agent, id, sim
-        if agent.pos == SVector(0, 0)
-            @test length(geom_neighborstates(sim, id, :grid_zero)) == 3
-        elseif agent.pos == SVector(1, 1)
-            @test count(
-                _ -> true, geom_neighborstates_iter(sim, id, :grid_zero),
-            ) == 3
-        elseif agent.pos == SVector(0, 4)
-            @test isempty(geom_neighborstates(sim, id, :grid_zero))
+        states = geom_neighborstates(sim, id, :grid_zero)
+        if agent.pos == SVector(0, 4)
+            @test isempty(states)
         else
-            @test agent.pos == SVector(4, 5)
-            @test count(
-                _ -> true, geom_neighborstates_iter(sim, id, :grid_zero),
-            ) == 3
+            @test agent.pos in (SVector(0, 0), SVector(1, 1), SVector(4, 5))
+            @test count(_ -> true, states) == 3
         end
         nothing
     end
@@ -225,20 +218,19 @@ end
 spatial_test_search(f::F, sim, id) where {F} = f(sim, id, :grid_from)
 
 function spatial_test_check_results(sim, id, expected)
-    pairs = @inferred spatial_test_search(geom_neighbors, sim, id)
-    ids = @inferred spatial_test_search(geom_neighborids, sim, id)
-    states = @inferred spatial_test_search(geom_neighborstates, sim, id)
+    pair_iter = spatial_test_search(geom_neighbors, sim, id)
+    id_iter = spatial_test_search(geom_neighborids, sim, id)
+    state_iter = spatial_test_search(geom_neighborstates, sim, id)
 
-    pair_iter = @inferred spatial_test_search(geom_neighbors_iter, sim, id)
-    id_iter = @inferred spatial_test_search(geom_neighborids_iter, sim, id)
-    state_iter = @inferred spatial_test_search(geom_neighborstates_iter, sim, id)
-
-    @test pairs isa Vector{Tuple{AgentID,AgentWithPosFrom}}
-    @test ids isa Vector{AgentID}
-    @test states isa Vector{AgentWithPosFrom}
     @test eltype(pair_iter) === Tuple{AgentID,AgentWithPosFrom}
     @test eltype(id_iter) === AgentID
     @test eltype(state_iter) === AgentWithPosFrom
+    pairs = collect(pair_iter)
+    ids = collect(id_iter)
+    states = collect(state_iter)
+    @test pairs isa Vector{Tuple{AgentID,AgentWithPosFrom}}
+    @test ids isa Vector{AgentID}
+    @test states isa Vector{AgentWithPosFrom}
 
     expected_ids = first.(expected)
     expected_states = last.(expected)
@@ -247,9 +239,6 @@ function spatial_test_check_results(sim, id, expected)
     @test sort(pairs; by=first) == sort(expected; by=first)
     @test sort(ids) == sort(expected_ids)
     @test sort(states; by=by_age) == sort(expected_states; by=by_age)
-    @test sort(collect(pair_iter); by=first) == sort(expected; by=first)
-    @test sort(collect(id_iter)) == sort(expected_ids)
-    @test sort(collect(state_iter); by=by_age) == sort(expected_states; by=by_age)
 end
 
 @testset "Geometric search result forms" begin
@@ -314,10 +303,12 @@ end
                 end
             end
 
-            @test sort(geom_neighbors(sim, id, name); by=first) ==
-                  sort(expected; by=first)
-            @test sort(geom_neighborids(sim, id, name)) == sort(first.(expected))
-            @test sort(geom_neighborstates(sim, id, name)) == sort(last.(expected))
+            pairs = collect(geom_neighbors(sim, id, name))
+            ids = collect(geom_neighborids(sim, id, name))
+            states = collect(geom_neighborstates(sim, id, name))
+            @test sort!(pairs; by=first) == sort(expected; by=first)
+            @test sort!(ids) == sort(first.(expected))
+            @test sort!(states) == sort(last.(expected))
             nothing
         end
     end
@@ -364,7 +355,7 @@ const spatial_independent_snapshot_model = ModelTypes() |>
             else
                 states = geom_neighborstates(sim, id, :grid_near)
                 if a.pos == visible_neighbor.pos
-                    @test states == [visible_neighbor]
+                    @test collect(states) == [visible_neighbor]
                 else
                     @test isempty(states)
                 end

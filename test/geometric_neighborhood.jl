@@ -1,5 +1,7 @@
 using Vahana, StaticArrays, Test
 
+include("node_cell_fixtures.jl")
+
 struct A
     pos::SVector{2,Float32}
 end
@@ -27,8 +29,10 @@ space = ContinuousSpace([(0,10),(0,10)])
     @test r.project_type === NamedTuple{(:x,),Tuple{Float64}}
     @test_throws AssertionError register_geom_neighborhood!(types, :nearby, d)
 
-    @test (types |> register_geom_neighborhood!(:second, d; backend=ReplicatedKDTree(leafsize=8))) === types
-    @test last(types.geom_neighborhoods).backend.leafsize == 8
+    @test (types |> register_geom_neighborhood!(
+        :second, d; backend=NodeSharedCellList(cell_size_factor=8),
+    )) === types
+    @test last(types.geom_neighborhoods).backend.cell_size_factor === 8.0
 
     # The default identity projection returns A for A and B for B, not one common type.
     identity_definition = GeometricNeighborhood(space, A, [A, B])
@@ -65,7 +69,8 @@ end
 
     @test register_geom_neighborhood!(types, :direct, space, A, A) === types
     direct = only(types.geom_neighborhoods)
-    @test direct.backend isa ReplicatedKDTree
+    @test direct.backend isa NodeSharedCellList
+    @test direct.backend.cell_size_factor === 1.0
     @test direct.definition.position_func(A(SVector(1f0, 2f0))) ==
           SVector(1f0, 2f0)
 
@@ -83,27 +88,12 @@ end
     @test piped.backend.cell_index === :sparse
 end
 
-@testset "Geometric neighborhood cell size" begin
-    default_width = GeometricNeighborhood(space, A, A; radius=2)
-    @test default_width.radius === 2.0
-    @test default_width.cell_size === 2.0
-
-    for width in (0.5, 2.0, 8.0)
-        definition = GeometricNeighborhood(
-            space, A, A; radius=2, cell_size=width,
-        )
-        @test definition.radius === 2.0
-        @test definition.cell_size === width
-    end
-
-    grid_space = GridSpace(((0, 9), (0, 9)))
-    grid = GeometricNeighborhood(grid_space, G, G; radius=0)
-    @test grid.radius === 0.0
-    @test grid.cell_size === 1.0
-
-    for invalid_width in (0.0, -1.0, Inf, NaN)
-        @test_throws ArgumentError GeometricNeighborhood(
-            space, A, A; cell_size=invalid_width,
+@testset "NodeSharedCellList cellsize factor validation" begin
+    types = ModelTypes() |> register_agenttype!(A)
+    for invalid_factor in (0.0, -1.0, Inf, NaN)
+        @test_throws ArgumentError register_geom_neighborhood!(
+            types, :invalid_factor, space, A, A;
+            backend=NodeSharedCellList(cell_size_factor=invalid_factor),
         )
     end
 end
@@ -118,19 +108,17 @@ end
     registration = last(types.geom_neighborhoods)
     static = @inferred Vahana.geom_static_data(registration)
     @test typeof(static) === Vahana.geom_static_type(registration)
-    expected = Set(
-        (dx, dy) for dx in -2:2 for dy in -2:2
-        if abs(dx) < 2 || abs(dy) < 2
-    )
+    expected = Set((dx, dy) for dx in -1:1 for dy in -1:1)
     @test Set(static.stencil) == expected
     @test registration.backend.cell_index === :auto
     @test static.layout === :dense
-    @test static.geometry.cell_counts == (5, 5)
-    @test static.cuts == Vahana._node_cell_cuts(UInt64(24), mpi.shmsize)
+    @test static.geometry.cell_counts == (4, 4)
+    @test static.cuts == Vahana._node_cell_cuts(UInt64(15), mpi.shmsize)
 
-    explicit = GeometricNeighborhood(space, A, A; radius=2, cell_size=4)
+    explicit = GeometricNeighborhood(space, A, A; radius=2)
     @test (types |> register_geom_neighborhood!(
-        :explicit_width, explicit; backend=NodeSharedCellList(cell_index=:sparse),
+        :explicit_width, explicit;
+        backend=NodeSharedCellList(cell_index=:sparse, cell_size_factor=2),
     )) === types
     registration = last(types.geom_neighborhoods)
     @test registration.definition.radius === 2.0
@@ -138,9 +126,16 @@ end
 
     grid_space = GridSpace(((0, 9), (0, 9)))
     grid = GeometricNeighborhood(
-        grid_space, G, G; radius=0, cell_size=2, project=_ -> nothing,
+        grid_space, G, G; radius=0, project=_ -> nothing,
     )
-    register_geom_neighborhood!(types, :grid, grid; backend=NodeSharedCellList(cell_index=:dense))
+    register_geom_neighborhood!(types, :default_grid, grid)
+    registration = last(types.geom_neighborhoods)
+    @test Vahana.geom_static_data(registration).geometry.cell_counts == (10, 10)
+
+    register_geom_neighborhood!(
+        types, :grid, grid;
+        backend=NodeSharedCellList(cell_index=:dense, cell_size_factor=2),
+    )
     registration = last(types.geom_neighborhoods)
     @test registration.project_type === Nothing
     static = @inferred Vahana.geom_static_data(registration)
@@ -149,7 +144,7 @@ end
     @test static.stencil == [(0, 0)]
 
     for radius in (0.0, -1.0, Inf, NaN)
-        invalid = GeometricNeighborhood(space, A, A; radius, cell_size=1.0)
+        invalid = GeometricNeighborhood(space, A, A; radius)
         @test_throws ArgumentError register_geom_neighborhood!(
             types, :invalid_radius, invalid; backend=NodeSharedCellList(),
         )
@@ -165,14 +160,39 @@ end
     )
 end
 
+@testset "NodeSharedCellList continuous cell size adjustment" begin
+    types = ModelTypes() |> register_agenttype!(A)
+    domain = ContinuousSpace(
+        ((0.0, 1000.0), (0.0, 1000.0)); periodic=true,
+    )
+    definition = GeometricNeighborhood(
+        domain, A, A; radius=1.0,
+    )
+
+    for (name, adjust, cells, offsets) in (
+        (:adjusted, true, 1999, 25),
+        (:original, false, 2000, 37),
+    )
+        register_geom_neighborhood!(
+            types, name, definition;
+            backend=NodeSharedCellList(
+                cell_size_factor=0.5, adjust_cell_size=adjust,
+            ),
+        )
+        static = Vahana.geom_static_data(last(types.geom_neighborhoods))
+        @test static.geometry.cell_counts == (cells, cells)
+        @test length(static.stencil) == offsets
+    end
+end
+
 @testset "NodeSharedCellList static layout" begin
     auto = NodeSharedCellList()
     dense = NodeSharedCellList(cell_index=:dense)
     sparse = NodeSharedCellList(cell_index=:sparse)
     layout(backend, cells) = Vahana._node_cell_layout(backend, UInt64(cells - 1))
 
-    @test layout(auto, 65_536) === :dense
-    @test layout(auto, 65_537) === :auto
+    @test layout(auto, 1_000_000) === :dense
+    @test layout(auto, 1_000_001) === :auto
     @test layout(auto, 127_999_999) === :auto
     @test layout(auto, 128_000_000) === :auto
     @test layout(dense, 128_000_000) === :dense
@@ -184,7 +204,7 @@ end
 @testset "NodeSharedCellList dense memory check" begin
     last_id = UInt64(3)
     required_bytes = 5 * sizeof(Int)
-    free_bytes = 20 * required_bytes
+    free_bytes = 100 * required_bytes
     total_bytes = 2 * free_bytes
 
     @test_logs Vahana._check_dense_index_memory(:nearby, last_id, total_bytes, free_bytes + 1)
@@ -195,7 +215,7 @@ end
     Geometric neighborhood 'nearby' may use a significant amount of memory
     on this node: at least $required_bytes bytes with the current
     settings, with $free_bytes bytes currently free.
-    To reduce memory use, increase cell_size or set cell_index=:sparse.
+    Increase cell_size_factor or use cell_index=:sparse to save memory.
     """
     @test_logs (:warn, warning) Vahana._check_dense_index_memory(
         :nearby, last_id, total_bytes, free_bytes,
@@ -206,7 +226,7 @@ end
     Geometric neighborhood 'nearby' cannot fit in RAM on this node with the
     current settings. It requires at least $required_bytes bytes, but this
     node reports only $too_little_ram bytes of total RAM.
-    Increase cell_size or set cell_index=:sparse.
+    Increase cell_size_factor or set cell_index=:sparse.
     """
     @test_throws ArgumentError(message) Vahana._check_dense_index_memory(
         :nearby, last_id, too_little_ram, 0,
@@ -214,7 +234,7 @@ end
 end
 
 @testset "NodeSharedCellList adaptive layout" begin
-    space = GridSpace(((0, 65_536),))
+    space = GridSpace(((0, 1_000_000),))
     geometry = Vahana.GridCellGeometry(space, 1.0)
     layout = Vahana._node_cell_layout(NodeSharedCellList(), geometry.max_cell_id)
     cuts = Vahana._node_cell_cuts(geometry.max_cell_id, mpi.shmsize)
@@ -224,8 +244,8 @@ end
 
     @test layout === :auto
     @test Vahana._node_cell_layout_adaptive(static_data, 0) === :sparse
-    @test Vahana._node_cell_layout_adaptive(static_data, 16_384) === :sparse
-    @test Vahana._node_cell_layout_adaptive(static_data, 16_385) === :dense
+    @test Vahana._node_cell_layout_adaptive(static_data, 500_000) === :sparse
+    @test Vahana._node_cell_layout_adaptive(static_data, 500_001) === :dense
     @test Vahana._node_cell_layout_adaptive(static_data, typemax(Int)) === :dense
 
     dense = Vahana.NodeCellStaticData(
@@ -322,7 +342,7 @@ const geom_cell_model = geom_test_types() |>
         @test isconcretetype(typeof(runtime))
         @test fieldtype(typeof(runtime), :prepared) === Union{Nothing,P}
         @test runtime.prepared === nothing
-        @test runtime.static_data.geometry.cell_counts == (10, 10)
+        @test runtime.static_data.geometry.cell_counts == (9, 9)
         @test runtime.static_data.cuts !== other_runtime.static_data.cuts
     end
 end
@@ -337,8 +357,11 @@ geom_test_nearby(sim) = sim.geom_neighborhoods.nearby
 
     @test fieldtype(typeof(sim), :geom_neighborhoods) === typeof(sim.geom_neighborhoods)
     nearby = @inferred geom_test_nearby(sim)
-    @test fieldtype(typeof(nearby), :static_data) === Nothing
-    @test nearby.static_data === nothing
+    S = Vahana.geom_static_type(nearby.registration)
+    @test fieldtype(typeof(nearby), :static_data) === S
+    @test nearby.static_data.geometry.cell_counts == (9, 9)
+    @test nearby.static_data.stencil !==
+          other.geom_neighborhoods.nearby.static_data.stencil
     @test nearby !== other.geom_neighborhoods.nearby
     @test nearby.prepared === nothing
     @test other.geom_neighborhoods.nearby.prepared === nothing
@@ -399,9 +422,12 @@ struct CellCollectEmptyProjection end
     function register_collection(name, projection; neighbor_filter=nothing)
         definition = GeometricNeighborhood(
             grid, mortal, [mortal, immortal]; position_func=position_func,
-            radius=1, cell_size=2, project=projection, neighbor_filter,
+            radius=1, project=projection, neighbor_filter,
         )
-        register_geom_neighborhood!(types, name, definition; backend=NodeSharedCellList())
+        register_geom_neighborhood!(
+            types, name, definition;
+            backend=NodeSharedCellList(cell_size_factor=2),
+        )
         last(types.geom_neighborhoods)
     end
 
@@ -409,8 +435,18 @@ struct CellCollectEmptyProjection end
     no_projection = register_collection(:no_projection, _ -> nothing)
     empty_projection = register_collection(:empty_projection, _ -> CellCollectEmptyProjection())
     geometry = Vahana.geom_static_data(projected).geometry
-    local_cells(sim, registration, T) =
-        Vahana._node_cell_collect_local(sim, registration, geometry, T)
+    function local_cells(sim, registration, T)
+        R = Vahana._node_cell_record_type(registration)
+        input = Vahana.NodeCellLocal(R)
+        Vahana._node_cell_collect_local!(
+            input, sim, registration, geometry, T,
+        )
+        cells = Dict{UInt64,Vector{R}}()
+        for (slot, record) in zip(input.slots, input.records)
+            push!(get!(Vector{R}, cells, input.keys[slot]), record)
+        end
+        cells
+    end
 
     function check_cells(cells, expected)
         @test Set(keys(cells)) == Set(keys(expected))
@@ -488,21 +524,21 @@ end
         cells[UInt64(0)] = [r1, r2]
         cells[UInt64(7)] = [r3]
 
-        packed = @inferred Vahana._node_cell_pack_local(cuts, [cells])
+        packed = @inferred node_cell_fixture_pack(cuts, [cells])
         @test packed.header_starts == [1, 2, 3]
         @test packed.record_starts == [1, 3, 4]
         @test packed.headers == [(UInt64(0), UInt64(2)), (UInt64(7), UInt64(1))]
         @test packed.records == [r1, r2, r3]
     end
 
-    @testset "distinct types sharing a cell stay separate" begin
+    @testset "distinct types sharing a cell keep record order" begin
         cuts = Vahana._node_cell_cuts(UInt64(9), 2)
         a = Dict{UInt64,Vector{R}}(UInt64(3) => [rec(3.0, 1), rec(3.0, 2)])
         b = Dict{UInt64,Vector{R}}(UInt64(3) => [rec(3.0, 3)])
 
-        packed = Vahana._node_cell_pack_local(cuts, [a, b])
-        # Two contributions with the same key, in type order.
-        @test packed.headers == [(UInt64(3), UInt64(2)), (UInt64(3), UInt64(1))]
+        packed = node_cell_fixture_pack(cuts, [a, b])
+        # One contribution per cell, with records in type order.
+        @test packed.headers == [(UInt64(3), UInt64(3))]
         @test packed.record_starts == [1, 4, 4]
         @test packed.records[1:2] == a[UInt64(3)]
         @test packed.records[3] == b[UInt64(3)][1]
@@ -515,7 +551,7 @@ end
         cells[UInt64(4)] = [rec(4.0, 2), rec(4.0, 3)]
         cells[UInt64(2)] = [rec(2.0, 4)]
 
-        packed = Vahana._node_cell_pack_local(cuts, [cells])
+        packed = node_cell_fixture_pack(cuts, [cells])
         @test packed.header_starts == [1, 2, 3, 4]
         @test packed.record_starts == [1, 2, 3, 5]
         @test packed.headers == [(UInt64(0), UInt64(1)), (UInt64(2), UInt64(1)),
@@ -524,7 +560,7 @@ end
                                   cells[UInt64(4)]...]
 
         empty = Dict{UInt64,Vector{R}}()
-        packed = Vahana._node_cell_pack_local(cuts, [empty])
+        packed = node_cell_fixture_pack(cuts, [empty])
         @test isempty(packed.headers)
         @test isempty(packed.records)
         @test packed.header_starts == [1, 1, 1, 1]
@@ -534,7 +570,7 @@ end
     @testset "zero-byte records" begin
         cuts = Vahana._node_cell_cuts(UInt64(9), 2)
         cells = Dict{UInt64,Vector{R0}}(UInt64(5) => [rec0(5.0, 1), rec0(5.0, 2)])
-        packed = @inferred Vahana._node_cell_pack_local(cuts, [cells])
+        packed = @inferred node_cell_fixture_pack(cuts, [cells])
         @test packed.headers == [(UInt64(5), UInt64(2))]
         @test packed.records == cells[UInt64(5)]
     end
@@ -547,7 +583,7 @@ end
         b = Dict{UInt64,Vector{R}}()
         b[UInt64(2)] = [rec(2.0, 3)]
 
-        packed = Vahana._node_cell_pack_local(cuts, [a, b])
+        packed = node_cell_fixture_pack(cuts, [a, b])
         # All contributions of type a precede those of type b.
         @test Set(packed.headers[1:2]) ==
             Set([(UInt64(4), UInt64(1)), (UInt64(1), UInt64(1))])
@@ -574,7 +610,7 @@ end
         cells[mid] = [rec(2.0, 3)]
         cells[max_key] = [rec(3.0, 4)]
 
-        packed = Vahana._node_cell_pack_local(cuts, [cells])
+        packed = node_cell_fixture_pack(cuts, [cells])
         @test packed.header_starts == [1, 3, 5]
         @test packed.record_starts == [1, 3, 5]
         # Owner 0 receives the lower two cells, owner 1 the upper two.
@@ -587,8 +623,9 @@ end
     @testset "packed records are copies" begin
         cuts = Vahana._node_cell_cuts(UInt64(9), 2)
         cells = Dict{UInt64,Vector{R}}(UInt64(0) => [rec(0.0, 1)])
-        packed = Vahana._node_cell_pack_local(cuts, [cells])
-        cells[UInt64(0)][1] = rec(0.0, 99)
+        input = node_cell_fixture_input([cells])
+        packed = Vahana._node_cell_pack_local!(cuts, input)
+        input.records[1] = rec(0.0, 99)
         @test packed.records[1] == rec(0.0, 1)
     end
 end
@@ -924,7 +961,7 @@ cell_query_test_position(a) = SVector{2,Float64}(position(a))
 const cell_query_test_definition = GeometricNeighborhood(
     ContinuousSpace(((0, 10), (0, 10)); periodic=(true, false)),
     A, [A, B]; position_func=cell_query_test_position,
-    radius=2.0, cell_size=0.5, project=projection,
+    radius=2.0, project=projection,
 )
 
 const cell_query_test_model = let
@@ -932,7 +969,9 @@ const cell_query_test_model = let
     for layout in (:dense, :sparse, :auto)
         register_geom_neighborhood!(
             types, layout, cell_query_test_definition;
-            backend=NodeSharedCellList(cell_index=layout),
+            backend=NodeSharedCellList(
+                cell_index=layout, cell_size_factor=0.25,
+            ),
         )
     end
     create_model(types, "GeomCellQueryTestModel")
@@ -972,23 +1011,21 @@ cell_query_call(f::F, sim, id, ::Val{name}) where {F,name} =
                     ) <= definition.radius
                 ]
                 @test length(expected) == (a.pos[2] == 7 ? 0 : 4)
-                for (eager, lazy, hits) in (
-                    (geom_neighbors, geom_neighbors_iter, expected),
-                    (geom_neighborids, geom_neighborids_iter, first.(expected)),
-                    (geom_neighborstates, geom_neighborstates_iter,
-                     last.(expected)),
+                for (search, hits) in (
+                    (geom_neighbors, expected),
+                    (geom_neighborids, first.(expected)),
+                    (geom_neighborstates, last.(expected)),
                 )
-                    actual = @inferred cell_query_call(eager, sim, id, query)
                     # Adaptive iterators can have either prepared layout.
                     iter = if name === :auto
-                        cell_query_call(lazy, sim, id, query)
+                        cell_query_call(search, sim, id, query)
                     else
-                        @inferred cell_query_call(lazy, sim, id, query)
+                        @inferred cell_query_call(search, sim, id, query)
                     end
-                    @test actual isa Vector{eltype(hits)}
                     @test eltype(iter) === eltype(hits)
-                    @test sort(actual) == sort(hits)
-                    @test sort(collect(iter)) == sort(hits)
+                    actual = collect(iter)
+                    @test actual isa Vector{eltype(hits)}
+                    @test sort!(actual) == sort(hits)
                 end
                 nothing
             end
@@ -1020,11 +1057,14 @@ const grid_query_test_model = let
     for (; name, space, width, layout) in grid_query_test_cases
         definition = GeometricNeighborhood(
             space, T, T; radius=grid_query_test_radius,
-            cell_size=width, project=_ -> nothing,
+            project=_ -> nothing,
         )
         register_geom_neighborhood!(
             types, name, definition;
-            backend=NodeSharedCellList(cell_index=layout),
+            backend=NodeSharedCellList(
+                cell_index=layout,
+                cell_size_factor=width / grid_query_test_radius,
+            ),
         )
     end
     create_model(types, "GeomGridQueryTestModel")
@@ -1055,8 +1095,8 @@ end
                            geom_distance(space, state.pos, pos) <=
                            grid_query_test_radius
                     ]
-                    actual = geom_neighborids(sim, id, name)
-                    @test sort(actual) == sort(expected)
+                    actual = collect(geom_neighborids(sim, id, name))
+                    @test sort!(actual) == sort(expected)
                     nothing
                 end
                 @test seen == Set(first.(records))
@@ -1079,17 +1119,17 @@ end
             query = Val(name)
             apply!(sim, A, A, []; neighborhoods=name) do _, id, sim
                 expected = id in near_ids ? filter(!=(id), near_ids) : ()
-                ids = @inferred cell_query_call(
-                    geom_neighborids, sim, id, query,
-                )
-                iter = cell_query_call(geom_neighborids_iter, sim, id, query)
+                iter = if name === :auto
+                    cell_query_call(geom_neighborids, sim, id, query)
+                else
+                    @inferred cell_query_call(
+                        geom_neighborids, sim, id, query,
+                    )
+                end
                 @test eltype(iter) === AgentID
-                @test ids == collect(iter) == AgentID[expected...]
+                @test collect(iter) == AgentID[expected...]
 
-                for f in (
-                    geom_neighborstates, geom_neighborstates_iter,
-                    geom_neighbors, geom_neighbors_iter,
-                )
+                for f in (geom_neighborstates, geom_neighbors)
                     @test_throws ArgumentError cell_query_call(f, sim, id, query)
                 end
                 nothing
@@ -1104,9 +1144,7 @@ struct EmptyGeomProjection end
 const geom_zero_projection_model = let
     types = geom_test_types()
     for (name, project, backend) in (
-        (:kd_nothing, _ -> nothing, ReplicatedKDTree()),
         (:cell_nothing, _ -> nothing, NodeSharedCellList()),
-        (:kd_empty, _ -> EmptyGeomProjection(), ReplicatedKDTree()),
         (:cell_empty, _ -> EmptyGeomProjection(), NodeSharedCellList()),
     )
         definition = GeometricNeighborhood(space, A, A; project)
@@ -1115,7 +1153,7 @@ const geom_zero_projection_model = let
     create_model(types, "GeomZeroProjectionModel")
 end
 
-@testset "Zero-byte projection query modes across backends" begin
+@testset "Zero-byte projection query modes" begin
     if mpi.size == 1
         sim = create_simulation(geom_zero_projection_model)
         near = A(SVector(1f0, 1f0))
@@ -1124,20 +1162,16 @@ end
         far_id = add_agent!(sim, far)
         finish_init!(sim; distribute=false)
 
-        for name in (:kd_nothing, :cell_nothing, :kd_empty, :cell_empty)
+        for name in (:cell_nothing, :cell_empty)
             seen = Set{AgentID}()
             apply!(sim, A, A, []; neighborhoods=name) do _, id, sim
                 push!(seen, id)
                 expected = id in near_ids ? filter(!=(id), near_ids) : ()
-                ids = geom_neighborids(sim, id, name)
-                iter = geom_neighborids_iter(sim, id, name)
+                iter = geom_neighborids(sim, id, name)
                 @test eltype(iter) === AgentID
-                @test ids == collect(iter) == AgentID[expected...]
+                @test collect(iter) == AgentID[expected...]
 
-                for f in (
-                    geom_neighborstates, geom_neighborstates_iter,
-                    geom_neighbors, geom_neighbors_iter,
-                )
+                for f in (geom_neighborstates, geom_neighbors)
                     @test_throws ArgumentError f(sim, id, name)
                 end
                 nothing

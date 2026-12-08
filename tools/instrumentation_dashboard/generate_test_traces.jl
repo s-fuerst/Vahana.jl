@@ -19,7 +19,7 @@ no_projection(a) = error("Zero-byte projection must not run")
 
 # Count callbacks on each rank so successful checks cannot be vacuous.
 const visits = Dict(name => 0 for name in (
-    :kd, :dense, :sparse, :auto, :projected, :ids,
+    :dense, :sparse, :auto, :projected, :ids,
 ))
 
 function first_step(a, id, sim)
@@ -41,10 +41,6 @@ function check_geometry(sim, id, name)
     @assert pairs == collect(zip(ids, states))
     visits[name] += 1
     nothing
-end
-
-function kd_query(a, id, sim)
-    check_geometry(sim, id, :kd)
 end
 
 function dense_query(a, id, sim)
@@ -121,8 +117,6 @@ auto_definition = GeometricNeighborhood(
     position_func=position, radius=1.0, project=projection,
 )
 
-register_geom_neighborhood!(types, :kd, definition;
-                            backend=ReplicatedKDTree())
 register_geom_neighborhood!(types, :dense, definition;
                             backend=NodeSharedCellList(cell_index=:dense))
 register_geom_neighborhood!(types, :sparse, definition;
@@ -143,7 +137,6 @@ sim = create_simulation(model; filename="InstrumentationNeighborhoods")
 add_agents!(sim, [A1((Float64(i), 1.0), i) for i in 1:50])
 finish_init!(sim)
 enable_instrumentation(true)
-apply!(sim, kd_query, A1, [A1], []; neighborhoods=:kd)
 apply!(sim, dense_query, A1, [A1], []; neighborhoods=:dense)
 apply!(sim, sparse_query, A1, [A1], []; neighborhoods=:sparse)
 apply!(sim, auto_query, A1, [A1], []; neighborhoods=:auto)

@@ -3,6 +3,8 @@ using Vahana
 using MPI
 using StaticArrays
 
+include("../node_cell_fixtures.jl")
+
 enable_asserts(true)
 suppress_warnings(true)
 
@@ -35,7 +37,7 @@ suppress_warnings(true)
     function verify(cellfn, cell_max, rec, ::Type{R}) where {R}
         cuts = Vahana._node_cell_cuts(cell_max, mpi.shmsize)
         (a, b) = cellfn(mpi.rank + 1, mpi.size, rec, R)
-        packed = Vahana._node_cell_pack_local(cuts, [a, b])
+        packed = node_cell_fixture_pack(cuts, [a, b])
         result = Vahana._node_cell_exchange(packed, mpi.comm, mpi.shmsize)
 
         # Every rank can recompute every sender's bundle for my owner.
@@ -44,7 +46,7 @@ suppress_warnings(true)
         roff = 1
         for s in 1:mpi.size
             (sa, sb) = cellfn(s, mpi.size, rec, R)
-            sp = Vahana._node_cell_pack_local(cuts, [sa, sb])
+            sp = node_cell_fixture_pack(cuts, [sa, sb])
             nh = sp.header_starts[myowner + 1] - sp.header_starts[myowner]
             nr = sp.record_starts[myowner + 1] - sp.record_starts[myowner]
             @test result.headers[hoff:hoff + nh - 1] ==
@@ -87,7 +89,7 @@ suppress_warnings(true)
             end
 
             cuts = Vahana._node_cell_cuts(UInt64(0), mpi.shmsize)
-            packed = Vahana._node_cell_pack_local(cuts, [cells])
+            packed = node_cell_fixture_pack(cuts, [cells])
             result = Vahana._node_cell_exchange(packed, mpi.comm, mpi.shmsize)
 
             if mpi.shmrank == 0

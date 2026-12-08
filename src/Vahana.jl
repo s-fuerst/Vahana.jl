@@ -194,7 +194,6 @@ include("geom_backends/CellGeometry.jl")
 include("geom_backends/CellStencils.jl")
 include("GeometricNeighborhood.jl")
 include("GeometricMethods.jl")
-include("geom_backends/ReplicatedKDTree.jl")
 include("geom_backends/NodeSharedCellList.jl")
 
 include("RandomNeighborhood.jl")

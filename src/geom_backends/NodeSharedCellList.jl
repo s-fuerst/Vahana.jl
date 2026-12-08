@@ -1,26 +1,38 @@
 export NodeSharedCellList
 
 # Small addressable grids always use dense storage in :auto mode.
-const _DENSE_ALWAYS_CELLS = 65_536
+const _DENSE_ALWAYS_CELLS = 1_000_000
 
 """
-    NodeSharedCellList(; cell_index=:auto)
+    NodeSharedCellList(; cell_index=:auto, cell_size_factor=1.0,
+                       adjust_cell_size=true)
 
-Use a cell list shared by all MPI ranks on the same node. The neighborhood
-definition supplies the target cell width and search radius.
+Use a cell list shared by all MPI ranks on the same node. The target cell
+width is `radius * cell_size_factor`. For a zero-radius grid neighborhood,
+use `1` in place of `radius`. The factor must be finite and positive.
 
 - `:dense` stores one offset per cell, including empty cells.
 - `:sparse` stores sorted keys and offsets for occupied cells only.
-- `:auto` chooses a layout based on the total cell count and, if needed,
-  the global live count of the registered neighbor types before filtering.
+- `:auto` uses dense storage for up to 1,000,000 cells. Above that limit,
+  it uses dense storage if there are at most two cells per live agent
+  of the registered neighbor types, counted globally before filtering.
 
 Both layouts store neighbor records in cell order and append a final
 sentinel to the offset vector.
+
+For continuous spaces, `adjust_cell_size` allows wider cells to avoid
+extra stencil offsets. Set it to `false` to keep the original cell counts.
 """
 Base.@kwdef struct NodeSharedCellList <: GeometricBackend
     # Requested layout for the published cell index.
     cell_index::Symbol = :auto
+    # Multiplier for the radius when choosing the target cell width.
+    cell_size_factor::Float64 = 1.0
+    # Whether continuous cells may grow to reduce the stencil reach.
+    adjust_cell_size::Bool = true
 end
+
+NodeSharedCellList(cell_index::Symbol) = NodeSharedCellList(; cell_index)
 
 const NodeCellRegistration =
     GeometricRegistration{<:GeometricNeighborhood,NodeSharedCellList}
@@ -31,7 +43,7 @@ const NodeCellRegistration =
     _check_dense_index_memory(name, max_cell_id, [total_bytes], [free_bytes])
 
 Check the memory required by the dense offset array. Reject it if it
-exceeds reported total RAM, and warn if it needs at least five percent of
+exceeds reported total RAM, and warn if it needs at least one percent of
 reported free RAM. Call only after checking that the dense cell index is
 addressable.
 """
@@ -50,14 +62,14 @@ function _check_dense_index_memory(
         Geometric neighborhood '$name' cannot fit in RAM on this node with the
         current settings. It requires at least $required_bytes bytes, but this
         node reports only $total_bytes bytes of total RAM.
-        Increase cell_size or set cell_index=:sparse.
+        Increase cell_size_factor or set cell_index=:sparse.
         """))
-    elseif free_bytes > 0 && required_bytes >= cld(free_bytes, 20)
+    elseif free_bytes > 0 && required_bytes >= cld(free_bytes, 100)
         @warn """
         Geometric neighborhood '$name' may use a significant amount of memory
         on this node: at least $required_bytes bytes with the current
         settings, with $free_bytes bytes currently free.
-        To reduce memory use, increase cell_size or set cell_index=:sparse.
+        Increase cell_size_factor or use cell_index=:sparse to save memory.
         """
     end
     nothing
@@ -72,7 +84,8 @@ For explicit dense storage, also check available RAM for the cell vector.
 """
 function geom_validate_backend(registration::NodeCellRegistration)
     (; definition, backend, project_type) = registration
-    (; space, radius, cell_size) = definition
+    (; space, radius) = definition
+    (; cell_size_factor) = backend
 
     if !(space isa Union{GridSpace,ContinuousSpace})
         throw(ArgumentError(
@@ -89,9 +102,9 @@ function geom_validate_backend(registration::NodeCellRegistration)
             "NodeSharedCellList requires a positive radius in ContinuousSpace.",
         ))
     end
-    if !(isfinite(cell_size) && cell_size > 0)
+    if !(isfinite(cell_size_factor) && cell_size_factor > 0)
         throw(ArgumentError(
-            "NodeSharedCellList cell_size must be finite and positive.",
+            "NodeSharedCellList cell_size_factor must be finite and positive.",
         ))
     end
     if !(backend.cell_index in (:dense, :sparse, :auto))
@@ -106,7 +119,7 @@ function geom_validate_backend(registration::NodeCellRegistration)
     end
 
     if backend.cell_index === :dense
-        geometry = _cell_geometry(definition)
+        geometry = _cell_geometry(registration)
         _node_cell_layout(backend, geometry.max_cell_id)
 
         # Check RAM once per shared-memory node, without a collective.
@@ -144,6 +157,37 @@ struct NodeCellStaticData{N,G}
     cuts::Vector{UInt64}
     # Precomputed candidate cell offsets relative to the query cell.
     stencil::Vector{NTuple{N,Int64}}
+    # Maximum absolute stencil offset on each axis.
+    run_reach::NTuple{N,Int64}
+    # Inclusive linear offsets of contiguous first-axis runs.
+    runs::Vector{NTuple{2,UInt64}}
+end
+
+function NodeCellStaticData(
+    geometry, layout, cuts, stencil::Vector{NTuple{N,Int64}},
+) where {N}
+    reach = ntuple(Val(N)) do axis
+        maximum(offset -> abs(offset[axis]), stencil; init=Int64(0))
+    end
+    runs = NTuple{2,UInt64}[]
+    previous = nothing
+    for offset in stencil
+        # Encode relative offsets with unsigned modular arithmetic.
+        shift = UInt64(0)
+        for axis in N:-1:1
+            shift = shift * UInt64(geometry.cell_counts[axis]) +
+                    reinterpret(UInt64, offset[axis])
+        end
+        if previous !== nothing &&
+           Base.tail(previous) == Base.tail(offset) &&
+           offset[1] == previous[1] + 1
+            runs[end] = (runs[end][1], shift)
+        else
+            push!(runs, (shift, shift))
+        end
+        previous = offset
+    end
+    NodeCellStaticData(geometry, layout, cuts, stencil, reach, runs)
 end
 
 """
@@ -159,16 +203,25 @@ function geom_static_type(registration::NodeCellRegistration)
 end
 
 """
-    _cell_geometry(definition)
+    _cell_geometry(registration)
 
 Build the cell geometry from the registered space and target cell size.
 """
-function _cell_geometry(definition::GeometricNeighborhood)
-    (; space, cell_size) = definition
+function _cell_geometry(registration::NodeCellRegistration)
+    (; space, radius) = registration.definition
+    base_width = space isa GridSpace && radius == 0 ? 1.0 : radius
+    cell_size = base_width * registration.backend.cell_size_factor
     if space isa GridSpace
         GridCellGeometry(space, cell_size)
     else
-        ContinuousCellGeometry(space, cell_size)
+        geometry = ContinuousCellGeometry(space, cell_size)
+        if registration.backend.adjust_cell_size
+            _adjust_continuous_cell_geometry(
+                geometry, space, cell_size, radius,
+            )
+        else
+            geometry
+        end
     end
 end
 
@@ -194,7 +247,7 @@ function _node_cell_layout(backend::NodeSharedCellList, max_cell_id::UInt64)
         if requested === :dense
             throw(ArgumentError(
                 "Dense offsets are not addressable; use :sparse or increase " *
-                "cell_size.",
+                "cell_size_factor.",
             ))
         end
         :sparse
@@ -238,7 +291,7 @@ layout where possible and partition the cells among the shared-memory ranks.
 """
 function geom_static_data(registration::NodeCellRegistration)
     definition = registration.definition
-    geometry = _cell_geometry(definition)
+    geometry = _cell_geometry(registration)
     layout = _node_cell_layout(registration.backend, geometry.max_cell_id)
     cuts = _node_cell_cuts(geometry.max_cell_id, mpi.shmsize)
     stencil = if geometry isa GridCellGeometry
@@ -317,54 +370,67 @@ projection field and value.
 
 ### Collect local
 
-"""
-    _node_cell_collect_local(sim, registration, geometry, agent_type)
+struct NodeCellLocal{R}
+    # Map from occupied cell keys to dense cell slots.
+    buckets::Dict{UInt64,Int}
+    # Cell key corresponding to each occupied slot.
+    keys::Vector{UInt64}
+    # Record counts, reused as write cursors during packing.
+    counts::Vector{Int}
+    # Cell slot corresponding to each collected record.
+    slots::Vector{Int}
+    # Records in collection order.
+    records::Vector{R}
+end
 
-Collect rank-local cell vectors for one local neighbor type. Returns a
-dictionary of cell ID to the records of the filtered neighbors in
-original state order. Vectors are allocated only for occupied cells. The
-collector does not perform collectives.
-"""
-function _node_cell_collect_local(
-    sim, registration, geometry, ::Type{T},
-) where {T}
+NodeCellLocal(::Type{R}) where {R} =
+    NodeCellLocal(Dict{UInt64,Int}(), UInt64[], Int[], Int[], R[])
+
+@inline function _node_cell_push_local!(input::NodeCellLocal, key, record)
+    slot = get!(input.buckets, key) do
+        push!(input.keys, key)
+        push!(input.counts, 0)
+        length(input.counts)
+    end
+    input.counts[slot] += 1
+    push!(input.slots, slot)
+    push!(input.records, record)
+    nothing
+end
+
+function _node_cell_collect_local!(
+    input::NodeCellLocal{R}, sim, registration, geometry, ::Type{T},
+) where {R,T}
     definition = registration.definition
-    R = _node_cell_record_type(registration)
     read = simfield(sim, T).read
     base_id = agent_id(typeid(sim, T), AgentNr(0))
-    filter = definition.neighbor_filter
-    project = definition.project
-    position_func = definition.position_func
+    immortal = has_hint(sim, T, :Immortal, :Agent)
 
-    cells = Dict{UInt64,Vector{R}}()
-    if has_hint(sim, T, :Immortal, :Agent)
-        for i in eachindex(read.state)
+    _node_cell_collect_records!(
+        input, definition, geometry, read, base_id, Val(immortal),
+    )
+end
+
+# Specialize the record loop on the concrete read buffer and mortality policy.
+function _node_cell_collect_records!(
+    input::NodeCellLocal{R}, definition, geometry,
+    read::Read, base_id::AgentID, ::Val{immortal},
+) where {R,Read,immortal}
+    for i in eachindex(read.state)
+        if immortal || !read.died[i]
             state = read.state[i]
-            if filter === nothing || filter(state)
-                position = position_func(state)
-                push!(
-                    get!(Vector{R}, cells, _cell_key(geometry, position)),
-                    _node_cell_record(R, position, base_id + i, project(state)),
+            if definition.neighbor_filter === nothing ||
+               definition.neighbor_filter(state)
+                pos = definition.position_func(state)
+                key = _cell_key(geometry, pos)
+                record = _node_cell_record(
+                    R, pos, base_id + i, definition.project(state),
                 )
-            end
-        end
-    else
-        for i in eachindex(read.state)
-            if !read.died[i]
-                state = read.state[i]
-                if filter === nothing || filter(state)
-                    position = position_func(state)
-                    push!(
-                        get!(Vector{R}, cells, _cell_key(geometry, position)),
-                        _node_cell_record(
-                            R, position, base_id + i, project(state),
-                        ),
-                    )
-                end
+                _node_cell_push_local!(input, key, record)
             end
         end
     end
-    cells
+    nothing
 end
 
 ### NodeCellPacked (local collected data is stored in a contiguous block)
@@ -396,64 +462,71 @@ Return the zero-based owner rank for `key`.
 end
 
 """
-    _node_cell_pack_local(cuts, cells_by_type)
-
-Pack rank-local headers and records into contiguous blocks by owner.
-Contributions from different agent types remain separate even if they
-share a cell. No MPI communication is performed.
+Pack one block per occupied cell, grouped by owner. Consume the counts
+in `input` as write cursors while preserving record order within each cell.
 """
-function _node_cell_pack_local(
-    cuts::Vector{UInt64},
-    cells_by_type::AbstractVector{Dict{UInt64,Vector{R}}},
-) where {R<:Union{NodeCellRecord,NodeCellRecord0}}
-    nowners = length(cuts) - 1
+function _node_cell_pack_local!(
+    cuts::Vector{UInt64}, input::NodeCellLocal{R},
+) where {R}
+    (; keys, counts, slots, records) = input
+    owners = Vector{Int}(undef, length(keys))
+    header_starts = zeros(Int, length(cuts))
+    record_starts = zeros(Int, length(cuts))
 
-    # The collector emits only occupied cells. Keep contributions from
-    # different agent types separate, even when they share a cell.
-    groups = [Pair{UInt64,Vector{R}}[] for _ in 1:nowners]
-    for cells in cells_by_type
-        for (key, records) in cells
-            owner = _node_cell_owner(cuts, key) + 1
-            push!(groups[owner], key => records)
-        end
+    for (slot, key) in enumerate(keys)
+        owner = _node_cell_owner(cuts, key) + 1
+        owners[slot] = owner
+        header_starts[owner + 1] += 1
+        record_starts[owner + 1] += counts[slot]
     end
-
-    # Each contribution uses one header but may contain multiple records.
-    # Compute separate ranges for both buffers; equal starts mark an empty range
-    header_starts = Vector{Int}(undef, length(cuts))
-    record_starts = Vector{Int}(undef, length(cuts))
     header_starts[1] = 1
     record_starts[1] = 1
-    for owner in 1:nowners
-        group = groups[owner]
-        header_starts[owner + 1] = header_starts[owner] + length(group)
+    cumsum!(header_starts, header_starts)
+    cumsum!(record_starts, record_starts)
 
-        stop = record_starts[owner]
-        for (_, records) in group
-            stop += length(records)
-        end
-        record_starts[owner + 1] = stop
+    next_header = copy(header_starts)
+    next_record = copy(record_starts)
+    headers = Vector{NTuple{2,UInt64}}(undef, length(keys))
+    packed = similar(records)
+    for (slot, key) in enumerate(keys)
+        owner = owners[slot]
+        count = counts[slot]
+        headers[next_header[owner]] = (key, UInt64(count))
+        next_header[owner] += 1
+        counts[slot] = next_record[owner]
+        next_record[owner] += count
+    end
+    for i in eachindex(records)
+        slot = slots[i]
+        packed[counts[slot]] = records[i]
+        counts[slot] += 1
     end
 
-    headers = Vector{NTuple{2,UInt64}}(undef, last(header_starts) - 1)
-    packed_records = Vector{R}(undef, last(record_starts) - 1)
+    NodeCellPacked(headers, packed, header_starts, record_starts)
+end
 
-    # Keep headers and record blocks in the same order so the receiver can
-    # locate each block by advancing through the records using the header
-    # counts.
-    for owner in 1:nowners
-        h = header_starts[owner]
-        i = record_starts[owner]
-        for (key, records) in groups[owner]
-            n = length(records)
-            headers[h] = (key, UInt64(n))
-            copyto!(packed_records, i, records, 1, n)
-            h += 1
-            i += n
-        end
+function _node_cell_collect_pack(
+    sim, registration, static_data, ::Type{R},
+) where {R}
+    definition = registration.definition
+    input = NodeCellLocal(R)
+
+    if definition.neighbor_filter === nothing
+        count = sum(
+            T -> _local_live_agent_count(sim, T),
+            definition.neighbor_types;
+            init=0,
+        )
+        sizehint!(input.slots, count)
+        sizehint!(input.records, count)
     end
 
-    NodeCellPacked(headers, packed_records, header_starts, record_starts)
+    for T in definition.neighbor_types
+        _node_cell_collect_local!(
+            input, sim, registration, static_data.geometry, T,
+        )
+    end
+    _node_cell_pack_local!(static_data.cuts, input)
 end
 
 ### MPI Transfer between nodes
@@ -645,15 +718,18 @@ end
     NodeCellSparsePrepared{R}
 
 Hold the prepared shared snapshot with sorted keys for occupied cells only,
-one offset per key, and a final sentinel.
+one offset per key, and a sentinel. An optional prefix directory follows
+that sentinel in the same window.
 """
 struct NodeCellSparsePrepared{R}
     # Neighbor records in cell order.
     records::SharedBuffer{R}
     # Sorted keys of occupied cells.
     keys::SharedBuffer{UInt64}
-    # One offset per key, followed by a final sentinel.
+    # Record offsets and sentinel, then optional prefix starts and sentinel.
     offsets::SharedBuffer{Int}
+    # Bits to discard from a cell key, or -1 without a prefix directory.
+    prefix_shift::Int
 end
 
 """
@@ -700,6 +776,42 @@ function _node_cell_owner_starts(owner_sizes)
         starts[i + 1] = starts[i] + count
     end
     starts
+end
+
+"""
+Choose the key shift and directory length, including the final sentinel.
+Keep small snapshots on plain binary search and cap the number of prefixes.
+"""
+function _node_cell_prefix_plan(max_key::UInt64, nkeys::Int)
+    if nkeys < 1024
+        (-1, 0)
+    else
+        max_buckets = min(nkeys ÷ 8, 1 << 16)
+        bits = 63 - leading_zeros(UInt64(max_buckets))
+        shift = max(0, 64 - leading_zeros(max_key) - bits)
+        (shift, Int(max_key >> shift) + 2)
+    end
+end
+
+"""
+Fill entries whose prefix boundaries belong to this owner's cell range.
+The insertion slot can be the end of the owner's key range, which is
+also the first possible slot in the next owner's range.
+"""
+function _node_cell_fill_prefix!(
+    starts, keys, lo::UInt64, hi::UInt64, slot::Int, stop_slot::Int,
+    shift::Int,
+)
+    first_bucket = lo == 0 ? 0 : Int((lo - UInt64(1)) >> shift) + 1
+    stop_bucket = hi == 0 ? 0 : Int((hi - UInt64(1)) >> shift) + 1
+    for bucket in first_bucket:(stop_bucket - 1)
+        threshold = UInt64(bucket) << shift
+        while slot < stop_slot && keys[slot] < threshold
+            slot += 1
+        end
+        starts[bucket + 1] = slot
+    end
+    nothing
 end
 
 """
@@ -760,16 +872,20 @@ function _node_cell_build_prepared(
         (cell_counts, record_starts, index_start, nrecords, noffsets, nkeys)
     end
     cell_counts, record_starts, index_start, nrecords, noffsets, nkeys = plan
+    prefix_shift, prefix_length = _node_cell_prefix_plan(
+        last(cuts) - UInt64(1), nkeys,
+    )
 
     # 3. Allocate the shared arrays collectively, in the same order.
     records, offsets, cell_keys = _inst_phase(sim, :cell_shared_alloc) do
+        total_offsets = Base.Checked.checked_add(noffsets, prefix_length)
         _check_shared_window_size(R, nrecords)
-        _check_shared_window_size(Int, noffsets)
+        _check_shared_window_size(Int, total_offsets)
         if sparse
             _check_shared_window_size(UInt64, nkeys)
         end
         records = _allocate_shared_buffer(R, nrecords, comm)
-        offsets = _allocate_shared_buffer(Int, noffsets, comm)
+        offsets = _allocate_shared_buffer(Int, total_offsets, comm)
         cell_keys = if sparse
             _allocate_shared_buffer(UInt64, nkeys, comm)
         end
@@ -784,8 +900,19 @@ function _node_cell_build_prepared(
             received.headers, received.records, cell_counts,
             cuts[owner], cuts[owner + 1], record_starts[owner], index_start,
         )
+        if prefix_length > 0
+            starts = @view offsets.values[(noffsets + 1):end]
+            keys = (cell_keys::SharedBuffer{UInt64}).values
+            _node_cell_fill_prefix!(
+                starts, keys, cuts[owner], cuts[owner + 1], index_start,
+                index_start + length(cell_counts), prefix_shift,
+            )
+        end
         if mpi.shmrank == 0
-            offsets.values[end] = last(record_starts)
+            offsets.values[noffsets] = last(record_starts)
+            if prefix_length > 0
+                offsets.values[end] = nkeys + 1
+            end
         end
     end
 
@@ -802,7 +929,7 @@ function _node_cell_build_prepared(
     if cell_keys === nothing
         NodeCellDensePrepared(records, offsets)
     else
-        NodeCellSparsePrepared(records, cell_keys, offsets)
+        NodeCellSparsePrepared(records, cell_keys, offsets, prefix_shift)
     end
 end
 
@@ -846,8 +973,8 @@ function _node_cell_layout_adaptive(
         # Static initialization has already checked that Dense is addressable.
         cell_count = Int(static_data.geometry.max_cell_id) + 1
 
-        # At most four cells per agent, without multiplying the agent count.
-        cld(cell_count, 4) <= live_neighbor_count ? :dense : :sparse
+        # At most two cells per agent, without multiplying the agent count.
+        cld(cell_count, 2) <= live_neighbor_count ? :dense : :sparse
     else
         static_data.layout
     end
@@ -890,12 +1017,7 @@ function geom_prepare!(sim, runtime::NodeCellRuntime)
 
         packed = _inst_phase(sim, :cell_collect_pack) do
             R = _node_cell_record_type(registration)
-            geometry = static_data.geometry
-            cells = Dict{UInt64,Vector{R}}[
-                _node_cell_collect_local(sim, registration, geometry, T)
-                for T in definition.neighbor_types
-            ]
-            _node_cell_pack_local(static_data.cuts, cells)
+            _node_cell_collect_pack(sim, registration, static_data, R)
         end
         _node_cell_build_prepared(packed, static_data, layout; sim)
     catch err
@@ -950,13 +1072,47 @@ end
     prepared::NodeCellSparsePrepared, key::UInt64,
 )
     keys = prepared.keys.values
-    slot = searchsortedfirst(keys, key)
-    if slot <= length(keys) && keys[slot] == key
-        offsets = prepared.offsets.values
+    offsets = prepared.offsets.values
+    sentinel = length(keys) + 1
+    start, stop = if prepared.prefix_shift < 0
+        (1, sentinel)
+    else
+        bucket = Int(key >> prepared.prefix_shift) + 1
+        (offsets[sentinel + bucket], offsets[sentinel + bucket + 1])
+    end
+    slot = searchsortedfirst(keys, key, start, stop - 1, Base.Order.Forward)
+    if slot < stop && keys[slot] == key
         offsets[slot]:(offsets[slot + 1] - 1)
     else
         1:0
     end
+end
+
+@inline function _node_cell_record_range(
+    prepared::NodeCellDensePrepared, lo::UInt64, hi::UInt64,
+)
+    offsets = prepared.offsets.values
+    offsets[Int(lo) + 1]:(offsets[Int(hi) + 2] - 1)
+end
+
+@inline function _node_cell_record_range(
+    prepared::NodeCellSparsePrepared, lo::UInt64, hi::UInt64,
+)
+    keys = prepared.keys.values
+    offsets = prepared.offsets.values
+    sentinel = length(keys) + 1
+    start, stop = if prepared.prefix_shift < 0
+        (1, sentinel)
+    else
+        bucket = Int(lo >> prepared.prefix_shift) + 1
+        (offsets[sentinel + bucket], offsets[sentinel + bucket + 1])
+    end
+    first = searchsortedfirst(keys, lo, start, stop - 1, Base.Order.Forward)
+    next = first
+    while next < sentinel && keys[next] <= hi
+        next += 1
+    end
+    offsets[first]:(offsets[next] - 1)
 end
 
 # Resolve the result type once, before traversing the snapshot.
@@ -973,7 +1129,7 @@ function _node_cell_result_type(
 )
     throw(ArgumentError(
         "Cell-list queries with a zero-byte projection support only " *
-        "geom_neighborids and geom_neighborids_iter.",
+        "geom_neighborids.",
     ))
 end
 
@@ -1008,6 +1164,10 @@ struct NodeCellQuery{T,D,S,V,N,M}
     counts::NTuple{N,Int64}
     # Precomputed offsets relative to the query cell.
     stencil::Vector{NTuple{N,Int64}}
+    # Linear origin key, used only for interior runs.
+    origin_key::UInt64
+    # Interior runs, or nothing to use individual stencil offsets.
+    runs::Union{Nothing,Vector{NTuple{2,UInt64}}}
     # Result mode selected by the public query.
     mode::M
 end
@@ -1024,6 +1184,17 @@ Base.eltype(::Type{<:NodeCellQuery{T}}) where {T} = T
 end
 
 @inline function Base.iterate(iter::NodeCellQuery, state)
+    runs = iter.runs
+    if runs === nothing
+        _node_cell_iterate(iter, state, iter.stencil)
+    else
+        _node_cell_iterate(iter, state, runs)
+    end
+end
+
+@inline function _node_cell_iterate(
+    iter::NodeCellQuery, state, slots::Vector{S},
+) where {S}
     stencil_slot, record_slot, last_record = state
     records = iter.prepared.records.values
     result = nothing
@@ -1044,22 +1215,32 @@ end
                     break
                 end
             end
-        elseif stencil_slot < length(iter.stencil)
+        elseif stencil_slot < length(slots)
             stencil_slot += 1
-            key = _stencil_key(
-                iter.counts, iter.space.periodic, iter.origin,
-                iter.stencil[stencil_slot],
-            )
-            if key !== nothing
-                range = _node_cell_record_range(iter.prepared, key)
-                record_slot = first(range)
-                last_record = last(range)
-            end
+            range = _node_cell_query_range(iter, slots[stencil_slot])
+            record_slot = first(range)
+            last_record = last(range)
         else
             break
         end
     end
     result
+end
+
+@inline function _node_cell_query_range(
+    iter::NodeCellQuery, offset::NTuple{N,Int64},
+) where {N}
+    key = _stencil_key(iter.counts, iter.space.periodic, iter.origin, offset)
+    key === nothing ? (1:0) : _node_cell_record_range(iter.prepared, key)
+end
+
+@inline function _node_cell_query_range(
+    iter::NodeCellQuery, run::NTuple{2,UInt64},
+)
+    lo, hi = run
+    _node_cell_record_range(
+        iter.prepared, iter.origin_key + lo, iter.origin_key + hi,
+    )
 end
 
 const NodeCellPrepared{R} =
@@ -1129,8 +1310,22 @@ end
     end
     _node_cell_check_distance(space, query_position)
 
+    use_runs = all(zip(origin, geometry.cell_counts, static_data.run_reach)) do x
+        i, count, reach = x
+        reach <= i < count - reach
+    end
+    origin_key = if use_runs
+        zero_offset = ntuple(_ -> Int64(0), Val(N))
+        _stencil_key(
+            geometry.cell_counts, space.periodic, origin, zero_offset,
+        )::UInt64
+    else
+        UInt64(0)
+    end
+    runs = use_runs ? static_data.runs : nothing
+
     NodeCellQuery{T,typeof(prepared),typeof(space),V,N,typeof(mode)}(
         prepared, space, radius, id, query_position, origin,
-        geometry.cell_counts, static_data.stencil, mode,
+        geometry.cell_counts, static_data.stencil, origin_key, runs, mode,
     )
 end

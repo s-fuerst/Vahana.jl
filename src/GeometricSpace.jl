@@ -258,50 +258,66 @@ function geom_wrap(space::GridSpace{N,B}, pos, clamp_nonperiodic::Bool=false) wh
     SVector{N,T}(coordinates)
 end
 
-function geom_wrap(space::ContinuousSpace{N}, pos, clamp_nonperiodic::Bool=false) where {N}
+function _geom_continuous_bounds_fit(space, ::Type{T}) where {T}
+    all(space.bounds) do (lo, hi)
+        isequal(T(lo), lo) && isequal(T(hi), hi)
+    end
+end
+
+@inline function _geom_wrap_continuous_axis(
+    space, axis, value, ::Type{T}, clamp_nonperiodic::Bool,
+) where {T}
+    lo, hi = space.bounds[axis]
+    lo = Float64(lo)
+    hi = Float64(hi)
+    coordinate = Float64(value)
+
+    periodic = space.periodic[axis]
+    if T === Float64 && periodic && lo < coordinate < hi
+        coordinate
+    elseif periodic
+        period = hi - lo
+        offset = mod(coordinate, period) - mod(lo, period)
+
+        if offset < 0
+            offset += period
+        end
+
+        wrapped = T(lo + offset)
+
+        # Conversion to T can round up to the excluded upper bound.
+        # Use the periodically equivalent lower bound in that case.
+        if wrapped >= hi
+            T(lo)
+        else
+            wrapped
+        end
+    elseif clamp_nonperiodic
+        T(clamp(coordinate, lo, hi))
+    else
+        if !(lo <= coordinate <= hi)
+            throw(ArgumentError(
+                "Position exceeds nonperiodic bounds on axis $axis."
+            ))
+        end
+
+        value
+    end
+end
+
+function geom_wrap(
+    space::ContinuousSpace{N}, pos, clamp_nonperiodic::Bool=false,
+) where {N}
     T = eltype(pos)
 
     @mayassert length(pos) == N
     @mayassert T <: SupportedContinuousCoordinate
-    @mayassert all(
-        bound -> isequal(T(bound[1]), bound[1]) &&
-                 isequal(T(bound[2]), bound[2]),
-        space.bounds,
-    )
+    @mayassert _geom_continuous_bounds_fit(space, T)
 
     coordinates = ntuple(N) do axis
-        lo = Float64(space.bounds[axis][1])
-        hi = Float64(space.bounds[axis][2])
-        coordinate = Float64(pos[axis])
-
-        if space.periodic[axis]
-            period = hi - lo
-            offset = mod(coordinate, period) - mod(lo, period)
-
-            if offset < 0
-                offset += period
-            end
-
-            wrapped = T(lo + offset)
-
-            # Conversion to T can round up to the excluded upper bound.
-            # Use the periodically equivalent lower bound in that case.
-            if wrapped >= hi
-                T(lo)
-            else
-                wrapped
-            end
-        elseif clamp_nonperiodic
-            T(clamp(coordinate, lo, hi))
-        else
-            if !(lo <= coordinate <= hi)
-                throw(ArgumentError(
-                    "Position exceeds nonperiodic bounds on axis $axis."
-                ))
-            end
-
-            pos[axis]
-        end
+        _geom_wrap_continuous_axis(
+            space, axis, pos[axis], T, clamp_nonperiodic,
+        )
     end
 
     SVector{N,T}(coordinates)
@@ -389,12 +405,20 @@ function geom_move(space::ContinuousSpace{N}, pos, move_vector) where {N}
 
     travel_fraction = t
 
-    target = SVector{N,Float64}(ntuple(N) do axis
-        muladd(travel_fraction, Float64(move_vector[axis]), Float64(pos[axis]))
-    end)
+    @mayassert _geom_continuous_bounds_fit(space, Float64)
 
-    target_normalized = geom_wrap(space, target, true)
-    result = SVector{N,T}(target_normalized)
+    normalized = ntuple(Val(N)) do axis
+        coordinate = muladd(
+            travel_fraction,
+            Float64(move_vector[axis]),
+            Float64(pos[axis]),
+        )
+        _geom_wrap_continuous_axis(
+            space, axis, coordinate, Float64, true,
+        )
+    end
+
+    result = SVector{N,T}(normalized)
 
     @mayassert geom_isvalidposition(space, result) (
         "Movement result is invalid after conversion to $T. " *
@@ -446,7 +470,9 @@ function geom_displacement(space::GridSpace{N,B}, from, to) where {N,B}
     SVector{N,R}(coordinates)
 end
 
-function geom_displacement(space::ContinuousSpace{N}, from, to) where {N}
+@inline function geom_displacement(
+    space::ContinuousSpace{N}, from, to,
+) where {N}
     @mayassert length(from) == N && length(to) == N
     @mayassert eltype(from) <: SupportedContinuousCoordinate
     @mayassert eltype(to) <: SupportedContinuousCoordinate
@@ -457,7 +483,7 @@ function geom_displacement(space::ContinuousSpace{N}, from, to) where {N}
         if space.periodic[axis]
             lo, hi = space.bounds[axis]
             period = Float64(hi) - Float64(lo)
-            reduced = rem(delta, period)
+            reduced = abs(delta) < period ? delta : rem(delta, period)
             half_period = period / 2
 
             if reduced > half_period
