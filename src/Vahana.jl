@@ -195,6 +195,7 @@ include("geom_backends/CellStencils.jl")
 include("GeometricNeighborhood.jl")
 include("GeometricMethods.jl")
 include("geom_backends/NodeSharedCellList.jl")
+include("geom_backends/SingleRankCellList.jl")
 
 include("RandomNeighborhood.jl")
 include("ModelTypes.jl")

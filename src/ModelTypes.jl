@@ -298,13 +298,16 @@ end
 register_global!(name, init_value::T) where T =
     types -> register_global!(types, name, init_value) 
 
+_default_geom_backend() =
+    mpi.size == 1 ? SingleRankCellList() : NodeSharedCellList()
+
 """
     register_geom_neighborhood!(
-        types, name, definition; backend=NodeSharedCellList(),
+        types, name, definition; backend=...,
     )
     register_geom_neighborhood!(
         types, name, space, query_types, neighbor_types;
-        backend=NodeSharedCellList(), kwargs...,
+        backend=..., kwargs...,
     )
 
 Register a geometric neighborhood under the symbol `name` and return `types`.
@@ -315,8 +318,10 @@ the optional keyword arguments described below. Register all involved agent
 types first, and register the neighborhood before calling
 [`create_model`](@ref).
 
-The optional `backend` selects the search implementation and defaults to
-[`NodeSharedCellList`](@ref). It can be specified with either form.
+The optional `backend` selects the search implementation. It defaults to
+[`SingleRankCellList`](@ref) on one MPI rank and
+[`NodeSharedCellList`](@ref) on multiple ranks. It can be specified with
+either form.
 
 In the second form, `position_func` maps an agent state to its position and
 defaults to `state -> state.pos`. The optional `neighbor_filter` selects
@@ -330,7 +335,7 @@ projection result type cannot be inferred, it can be specified with
 
 The optional `weight` sets a relative partitioning weight and does not
 change query results. It defaults to `1.0`. To scale the target cell
-width, pass `backend=NodeSharedCellList(cell_size_factor=...)`.
+width, pass `cell_size_factor` to the selected backend.
 
 A pipeable version of `register_geom_neighborhood!` is also available,
 enabling the construction of a Model via a sequence of `register_*`
@@ -343,7 +348,7 @@ function register_geom_neighborhood!(
     types::ModelTypes,
     name::Symbol,
     definition::T;
-    backend::GeometricBackend=NodeSharedCellList(),
+    backend::GeometricBackend=_default_geom_backend(),
 ) where {T<:GeometricNeighborhood}
     @assert !(name in (registration.name for registration in types.geom_neighborhoods)) (
         "Geometric neighborhood $name is already registered"
@@ -445,7 +450,7 @@ function register_geom_neighborhood!(
     space::GeometricSpace,
     query_types,
     neighbor_types;
-    backend::GeometricBackend=NodeSharedCellList(),
+    backend::GeometricBackend=_default_geom_backend(),
     kwargs...,
 )
     definition = GeometricNeighborhood(

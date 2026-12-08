@@ -69,10 +69,15 @@ end
 
     @test register_geom_neighborhood!(types, :direct, space, A, A) === types
     direct = only(types.geom_neighborhoods)
-    @test direct.backend isa NodeSharedCellList
+    default_backend = mpi.size == 1 ? SingleRankCellList : NodeSharedCellList
+    @test direct.backend isa default_backend
     @test direct.backend.cell_size_factor === 1.0
     @test direct.definition.position_func(A(SVector(1f0, 2f0))) ==
           SVector(1f0, 2f0)
+
+    @test register_geom_neighborhood!(types, :definition, direct.definition) ===
+          types
+    @test last(types.geom_neighborhoods).backend isa default_backend
 
     position_func = a -> reverse(a.pos)
     @test (types |> register_geom_neighborhood!(
@@ -1183,3 +1188,4 @@ end
 end
 
 include("geometric_query_regressions.jl")
+include("single_rank_cell_list.jl")

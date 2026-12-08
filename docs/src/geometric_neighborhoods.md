@@ -128,9 +128,11 @@ geom_distance
 
 ## Cell-list backend
 
-`NodeSharedCellList()` is the default search backend. It shares its cell
-index and neighbor records among MPI
-ranks on the same node. It supports all three metrics and both space types.
+On one MPI rank, the default is `SingleRankCellList()`, which builds the
+index in local arrays without MPI windows or record exchange. On multiple
+ranks, the default is `NodeSharedCellList()`, which shares its index and
+neighbor records among ranks on the same node. Both support all three
+metrics and both space types.
 Use a positive radius in continuous space; grid neighborhoods may use
 radius zero to find other agents at the same position.
 
@@ -153,6 +155,11 @@ enlarge the cells to avoid extra stencil offsets. Set
 When migrating from the removed replicated KD-tree backend, omit the
 `backend` keyword to use the default cell list.
 
+Both backends accept the same layout and cell-size options. On one rank,
+you can explicitly select `NodeSharedCellList` instead. Registration rejects
+`SingleRankCellList` on more than one MPI rank.
+
 ```@docs
 NodeSharedCellList
+SingleRankCellList
 ```

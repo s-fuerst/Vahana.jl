@@ -1,5 +1,7 @@
 export NodeSharedCellList
 
+abstract type CellListBackend <: GeometricBackend end
+
 # Small addressable grids always use dense storage in :auto mode.
 const _DENSE_ALWAYS_CELLS = 1_000_000
 
@@ -23,7 +25,7 @@ sentinel to the offset vector.
 For continuous spaces, `adjust_cell_size` allows wider cells to avoid
 extra stencil offsets. Set it to `false` to keep the original cell counts.
 """
-Base.@kwdef struct NodeSharedCellList <: GeometricBackend
+Base.@kwdef struct NodeSharedCellList <: CellListBackend
     # Requested layout for the published cell index.
     cell_index::Symbol = :auto
     # Multiplier for the radius when choosing the target cell width.
@@ -33,6 +35,9 @@ Base.@kwdef struct NodeSharedCellList <: GeometricBackend
 end
 
 NodeSharedCellList(cell_index::Symbol) = NodeSharedCellList(; cell_index)
+
+const CellListRegistration =
+    GeometricRegistration{<:GeometricNeighborhood,<:CellListBackend}
 
 const NodeCellRegistration =
     GeometricRegistration{<:GeometricNeighborhood,NodeSharedCellList}
@@ -77,47 +82,53 @@ end
 
 
 """
-    geom_validate_backend(registration)
+    _validate_cell_list(registration)
 
 Validate the space, radius, cell size, index layout, and projection type.
-For explicit dense storage, also check available RAM for the cell vector.
 """
-function geom_validate_backend(registration::NodeCellRegistration)
+function _validate_cell_list(registration::CellListRegistration)
     (; definition, backend, project_type) = registration
+    name = nameof(typeof(backend))
     (; space, radius) = definition
     (; cell_size_factor) = backend
 
     if !(space isa Union{GridSpace,ContinuousSpace})
         throw(ArgumentError(
-            "NodeSharedCellList requires GridSpace or ContinuousSpace.",
+            "$name requires GridSpace or ContinuousSpace.",
         ))
     end
     if !(isfinite(radius) && radius >= 0)
         throw(ArgumentError(
-            "NodeSharedCellList requires a finite, nonnegative radius.",
+            "$name requires a finite, nonnegative radius.",
         ))
     end
     if space isa ContinuousSpace && radius == 0
         throw(ArgumentError(
-            "NodeSharedCellList requires a positive radius in ContinuousSpace.",
+            "$name requires a positive radius in ContinuousSpace.",
         ))
     end
     if !(isfinite(cell_size_factor) && cell_size_factor > 0)
         throw(ArgumentError(
-            "NodeSharedCellList cell_size_factor must be finite and positive.",
+            "$name cell_size_factor must be finite and positive.",
         ))
     end
     if !(backend.cell_index in (:dense, :sparse, :auto))
         throw(ArgumentError(
-            "NodeSharedCellList cell_index must be :dense, :sparse, or :auto.",
+            "$name cell_index must be :dense, :sparse, or :auto.",
         ))
     end
     if !(isconcretetype(project_type) && isbitstype(project_type))
         throw(ArgumentError(
-            "NodeSharedCellList requires a concrete isbits projection type.",
+            "$name requires a concrete isbits projection type.",
         ))
     end
 
+    nothing
+end
+
+function geom_validate_backend(registration::NodeCellRegistration)
+    _validate_cell_list(registration)
+    backend = registration.backend
     if backend.cell_index === :dense
         geometry = _cell_geometry(registration)
         _node_cell_layout(backend, geometry.max_cell_id)
@@ -195,7 +206,7 @@ end
 
 Return the static data type for the registered space and its dimension.
 """
-function geom_static_type(registration::NodeCellRegistration)
+function geom_static_type(registration::CellListRegistration)
     space = registration.definition.space
     N = length(space.bounds)
     G = space isa GridSpace ? GridCellGeometry{N} : ContinuousCellGeometry{N}
@@ -207,7 +218,7 @@ end
 
 Build the cell geometry from the registered space and target cell size.
 """
-function _cell_geometry(registration::NodeCellRegistration)
+function _cell_geometry(registration::CellListRegistration)
     (; space, radius) = registration.definition
     base_width = space isa GridSpace && radius == 0 ? 1.0 : radius
     cell_size = base_width * registration.backend.cell_size_factor
@@ -233,7 +244,7 @@ Resolve the layout when the fixed geometry is enough to decide. A remaining
 neighbor types without applying the neighbor filter. This function does not
 inspect the population or available RAM.
 """
-function _node_cell_layout(backend::NodeSharedCellList, max_cell_id::UInt64)
+function _node_cell_layout(backend::CellListBackend, max_cell_id::UInt64)
     requested = backend.cell_index
 
     # The largest ID is zero-based: the offset vector needs max_cell_id + 2
@@ -289,7 +300,7 @@ end
 Build the fixed cell geometry and precompute the stencil. Resolve the
 layout where possible and partition the cells among the shared-memory ranks.
 """
-function geom_static_data(registration::NodeCellRegistration)
+function geom_static_data(registration::CellListRegistration)
     definition = registration.definition
     geometry = _cell_geometry(registration)
     layout = _node_cell_layout(registration.backend, geometry.max_cell_id)
@@ -341,7 +352,7 @@ end
 Return the concrete record type for the registered coordinates and
 projection. Omit the projection field if its type has zero size.
 """
-function _node_cell_record_type(registration::NodeCellRegistration)
+function _node_cell_record_type(registration::CellListRegistration)
     N = length(registration.definition.space.bounds)
     V = SVector{N,registration.coordinate_type}
     P = registration.project_type
@@ -505,8 +516,8 @@ function _node_cell_pack_local!(
     NodeCellPacked(headers, packed, header_starts, record_starts)
 end
 
-function _node_cell_collect_pack(
-    sim, registration, static_data, ::Type{R},
+function _cell_list_collect(
+    sim, registration, geometry, ::Type{R},
 ) where {R}
     definition = registration.definition
     input = NodeCellLocal(R)
@@ -523,9 +534,16 @@ function _node_cell_collect_pack(
 
     for T in definition.neighbor_types
         _node_cell_collect_local!(
-            input, sim, registration, static_data.geometry, T,
+            input, sim, registration, geometry, T,
         )
     end
+    input
+end
+
+function _node_cell_collect_pack(
+    sim, registration, static_data, ::Type{R},
+) where {R}
+    input = _cell_list_collect(sim, registration, static_data.geometry, R)
     _node_cell_pack_local!(static_data.cuts, input)
 end
 
@@ -701,13 +719,16 @@ end
 
 ### Prepare & Release
 
+abstract type DenseCellSnapshot{R} end
+abstract type SparseCellSnapshot{R} end
+
 """
     NodeCellDensePrepared{R}
 
 Hold the prepared shared snapshot with one offset per cell, including empty
 cells, followed by a final sentinel.
 """
-struct NodeCellDensePrepared{R}
+struct NodeCellDensePrepared{R} <: DenseCellSnapshot{R}
     # Neighbor records in cell order.
     records::SharedBuffer{R}
     # One offset per cell, followed by a final sentinel.
@@ -721,7 +742,7 @@ Hold the prepared shared snapshot with sorted keys for occupied cells only,
 one offset per key, and a sentinel. An optional prefix directory follows
 that sentinel in the same window.
 """
-struct NodeCellSparsePrepared{R}
+struct NodeCellSparsePrepared{R} <: SparseCellSnapshot{R}
     # Neighbor records in cell order.
     records::SharedBuffer{R}
     # Sorted keys of occupied cells.
@@ -741,12 +762,19 @@ of the dense and sparse types for `:auto`.
 function geom_prepared_type(registration::NodeCellRegistration)
     R = _node_cell_record_type(registration)
 
-    if registration.backend.cell_index === :dense
-        NodeCellDensePrepared{R}
-    elseif registration.backend.cell_index === :sparse
-        NodeCellSparsePrepared{R}
+    _cell_list_prepared_type(
+        registration.backend.cell_index,
+        NodeCellDensePrepared{R}, NodeCellSparsePrepared{R},
+    )
+end
+
+function _cell_list_prepared_type(layout, ::Type{D}, ::Type{S}) where {D,S}
+    if layout === :dense
+        D
+    elseif layout === :sparse
+        S
     else
-        Union{NodeCellDensePrepared{R},NodeCellSparsePrepared{R}}
+        Union{D,S}
     end
 end
 
@@ -934,12 +962,12 @@ function _node_cell_build_prepared(
 end
 
 """
-    _node_cell_live_count(sim, types)
+    _cell_list_local_live_count(sim, types)
 
-Count live agents of the given types across ranks, without applying the
-neighbor filter. Saturate the count at `typemax(Int)`.
+Count local live agents of the given types before filtering, saturating
+at `typemax(Int)`.
 """
-function _node_cell_live_count(sim, types)
+function _cell_list_local_live_count(sim, types)
     limit = typemax(Int)
     local_count = 0
     for T in types
@@ -947,6 +975,12 @@ function _node_cell_live_count(sim, types)
         local_count += min(n, limit - local_count)
     end
 
+    local_count
+end
+
+function _node_cell_live_count(sim, types)
+    limit = typemax(Int)
+    local_count = _cell_list_local_live_count(sim, types)
     live = local_count
     if mpi.active
         live = 0
@@ -957,6 +991,7 @@ function _node_cell_live_count(sim, types)
     live
 end
 
+const CellListRuntime = NeighborhoodRuntime{<:CellListRegistration}
 const NodeCellRuntime = NeighborhoodRuntime{<:NodeCellRegistration}
 
 """
@@ -981,6 +1016,20 @@ function _node_cell_layout_adaptive(
 end
 
 
+function _cell_list_check_read_access(sim, registration)
+    (; definition, name) = registration
+    for types in (definition.query_types, definition.neighbor_types)
+        for T in types
+            if !windows(sim, T).prepared
+                throw(ArgumentError(
+                    "Neighborhood $name requires read access to $T.",
+                ))
+            end
+        end
+    end
+    nothing
+end
+
 """
     geom_prepare!(sim, runtime)
 
@@ -995,15 +1044,7 @@ function geom_prepare!(sim, runtime::NodeCellRuntime)
     name = registration.name
 
     try
-        for types in (definition.query_types, definition.neighbor_types)
-            for T in types
-                if !windows(sim, T).prepared
-                    throw(ArgumentError(
-                        "Neighborhood $name requires read access to $T.",
-                    ))
-                end
-            end
-        end
+        _cell_list_check_read_access(sim, registration)
 
         layout = static_data.layout
         if layout === :auto
@@ -1052,27 +1093,30 @@ end
 
 ### Queries
 
+@inline _cell_list_values(buffer::SharedBuffer) = buffer.values
+@inline _cell_list_values(buffer::Vector) = buffer
+
 """
     _node_cell_record_range(prepared, key)
 
-Return the one-based indices in `prepared.records.values` for the
+Return the one-based record indices for the
 zero-based cell key. An unoccupied cell yields an empty range. Dense
 storage addresses the offset slot directly; sparse storage searches
 the sorted occupied keys.
 """
 @inline function _node_cell_record_range(
-    prepared::NodeCellDensePrepared, key::UInt64,
+    prepared::DenseCellSnapshot, key::UInt64,
 )
-    offsets = prepared.offsets.values
+    offsets = _cell_list_values(prepared.offsets)
     slot = Int(key) + 1
     offsets[slot]:(offsets[slot + 1] - 1)
 end
 
 @inline function _node_cell_record_range(
-    prepared::NodeCellSparsePrepared, key::UInt64,
+    prepared::SparseCellSnapshot, key::UInt64,
 )
-    keys = prepared.keys.values
-    offsets = prepared.offsets.values
+    keys = _cell_list_values(prepared.keys)
+    offsets = _cell_list_values(prepared.offsets)
     sentinel = length(keys) + 1
     start, stop = if prepared.prefix_shift < 0
         (1, sentinel)
@@ -1089,17 +1133,17 @@ end
 end
 
 @inline function _node_cell_record_range(
-    prepared::NodeCellDensePrepared, lo::UInt64, hi::UInt64,
+    prepared::DenseCellSnapshot, lo::UInt64, hi::UInt64,
 )
-    offsets = prepared.offsets.values
+    offsets = _cell_list_values(prepared.offsets)
     offsets[Int(lo) + 1]:(offsets[Int(hi) + 2] - 1)
 end
 
 @inline function _node_cell_record_range(
-    prepared::NodeCellSparsePrepared, lo::UInt64, hi::UInt64,
+    prepared::SparseCellSnapshot, lo::UInt64, hi::UInt64,
 )
-    keys = prepared.keys.values
-    offsets = prepared.offsets.values
+    keys = _cell_list_values(prepared.keys)
+    offsets = _cell_list_values(prepared.offsets)
     sentinel = length(keys) + 1
     start, stop = if prepared.prefix_shift < 0
         (1, sentinel)
@@ -1176,7 +1220,7 @@ Base.IteratorSize(::Type{<:NodeCellQuery}) = Base.SizeUnknown()
 Base.eltype(::Type{<:NodeCellQuery{T}}) where {T} = T
 
 @inline function Base.iterate(iter::NodeCellQuery)
-    if isempty(iter.prepared.records.values)
+    if isempty(_cell_list_values(iter.prepared.records))
         nothing
     else
         iterate(iter, (0, 1, 0))
@@ -1196,7 +1240,7 @@ end
     iter::NodeCellQuery, state, slots::Vector{S},
 ) where {S}
     stencil_slot, record_slot, last_record = state
-    records = iter.prepared.records.values
+    records = _cell_list_values(iter.prepared.records)
     result = nothing
 
     while true
@@ -1243,16 +1287,16 @@ end
     )
 end
 
-const NodeCellPrepared{R} =
-    Union{NodeCellDensePrepared{R},NodeCellSparsePrepared{R}}
+const CellListPrepared{R} =
+    Union{DenseCellSnapshot{R},SparseCellSnapshot{R}}
 
 """
     geom_results(runtime, id, position, mode)
 
 Construct a typed iterator over exact matches in the published snapshot.
 """
-@inline function geom_results(runtime::NodeCellRuntime, id, position, mode)
-    prepared = runtime.prepared::NodeCellPrepared
+@inline function geom_results(runtime::CellListRuntime, id, position, mode)
+    prepared = runtime.prepared::CellListPrepared
     definition = runtime.registration.definition
 
     _node_cell_query(
@@ -1293,7 +1337,7 @@ function _node_cell_check_distance(
 end
 
 @inline function _node_cell_query(
-    prepared::NodeCellPrepared{R}, static_data::NodeCellStaticData{N},
+    prepared::CellListPrepared{R}, static_data::NodeCellStaticData{N},
     space, radius, id, position, mode,
 ) where {R,N}
     T = _node_cell_result_type(R, mode)
