@@ -20,8 +20,8 @@ const mpi = VMPI(nothing, 0, 0, false, false, nothing, 0, 0, 0)
 
 function mpiinit()
     version = MPI.Get_version()
-    if version < v"4.0"
-        error("Vahana requires MPI 4.0 or newer; the loaded MPI library reports MPI $version.")
+    if version < v"3.1"
+        error("Vahana requires MPI 3.1 or newer; loaded MPI $version.")
     end
 
     MPI.Init(; threadlevel = :single)

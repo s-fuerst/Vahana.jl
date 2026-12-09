@@ -485,8 +485,8 @@ function _node_shared_random_exchange!(
     _inst_diag_barrier(sim, :ready_wait_join_values)
     _inst_phase(sim, label, T; kind=:alltoallv, si=sent, ri=received,
                 sb=sent * sizeof(V), rb=received * sizeof(V)) do
-        MPI.API.MPI_Alltoallv_c(
-            send, send_counts, send_displs, datatype,
+        _mpi_alltoallv!(
+            send, send_counts, send_displs,
             recv, recv_counts, recv_displs, datatype, mpi.comm,
         )
     end

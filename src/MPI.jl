@@ -602,6 +602,40 @@ end
 
 
 
+_mpi_has_large_counts() = MPI.MPI_VERSION >= v"4.0"
+
+function _fits_mpi_cint(values)
+    all(value -> 0 <= value <= typemax(Cint), values)
+end
+
+function _mpi_alltoallv!(
+    send, send_counts, send_displs, recv, recv_counts, recv_displs,
+    datatype, comm,
+)
+    if _mpi_has_large_counts()
+        MPI.API.MPI_Alltoallv_c(
+            send, send_counts, send_displs, datatype,
+            recv, recv_counts, recv_displs, datatype, comm,
+        )
+    else
+        fits = _fits_mpi_cint(send_counts) &&
+               _fits_mpi_cint(send_displs) &&
+               _fits_mpi_cint(recv_counts) &&
+               _fits_mpi_cint(recv_displs)
+        if MPI.Allreduce(Int(!fits), MPI.MAX, comm) != 0
+            throw(OverflowError(
+                "Alltoallv counts or offsets exceed MPI 3.1 limits; " *
+                "use MPI 4.0+.",
+            ))
+        end
+        MPI.API.MPI_Alltoallv(
+            send, Cint.(send_counts), Cint.(send_displs), datatype,
+            recv, Cint.(recv_counts), Cint.(recv_displs), datatype, comm,
+        )
+    end
+    nothing
+end
+
 function _join_layout(sizes::Vector{Int64})
     counts = Vector{MPI.API.MPI_Count}(undef, length(sizes))
     displacements = Vector{MPI.API.MPI_Aint}(undef, length(sizes))
@@ -634,7 +668,7 @@ end
 # join(vec) returns [1, 2, 4] on all ranks.
 #
 # With the `sim` keyword, the length exchange (`Allgather`) is recorded as
-# `:join_sizes` and the data exchange (`MPI_Allgatherv_c`) as `:join_values`.
+# `:join_sizes` and the data exchange as `:join_values`.
 # Both events use the `type` keyword. If `label` is also supplied, it wraps
 # the whole join in a purpose event, e.g.
 # `join(aids; sim = sim, label = :join_died, type = T)`.
@@ -647,15 +681,34 @@ function join(vec::Vector{T}; sim = nothing, label = nothing, type = Nothing) wh
     local_size = Int64(length(vec))
     sizes = _join_sizes(local_size, sim, type)
     counts, displacements, total = _join_layout(sizes)
+    large_counts = _mpi_has_large_counts()
+
+    if !large_counts &&
+       !(_fits_mpi_cint(counts) && _fits_mpi_cint(displacements))
+        throw(OverflowError(
+            "Join counts or offsets exceed MPI 3.1 limits; use MPI 4.0+.",
+        ))
+    end
+
     values = Vector{T}(undef, total)
     datatype = MPI.Datatype(T)
+    send_count = counts[mpi.rank + 1]
 
     _inst_diag_barrier(sim, :ready_wait_join_values)
     _inst_phase(sim, :join_values, type; kind = :allgatherv,
                 si = local_size, ri = total,
                 sb = local_size * sizeof(T), rb = total * sizeof(T)) do
-        MPI.API.MPI_Allgatherv_c(vec, counts[mpi.rank + 1], datatype,
-                                values, counts, displacements, datatype, mpi.comm)
+        if large_counts
+            MPI.API.MPI_Allgatherv_c(
+                vec, send_count, datatype, values, counts, displacements,
+                datatype, mpi.comm,
+            )
+        else
+            MPI.API.MPI_Allgatherv(
+                vec, Cint(send_count), datatype, values, Cint.(counts),
+                Cint.(displacements), datatype, mpi.comm,
+            )
+        end
     end
 
     if sim !== nothing && label !== nothing

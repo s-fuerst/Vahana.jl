@@ -577,8 +577,8 @@ end
     _node_cell_exchange_buffer(send, send_counts, send_displs,
                                recv_counts, comm)
 
-Collectively exchange one typed buffer with `MPI_Alltoallv_c`. Return the
-received elements in sender order.
+Collectively exchange one typed buffer with a variable-count all-to-all.
+Return the received elements in sender order.
 """
 function _node_cell_exchange_buffer(
     send::Vector{T}, send_counts, send_displs, recv_counts, comm,
@@ -586,8 +586,8 @@ function _node_cell_exchange_buffer(
     datatype = MPI.Datatype(T)
     recv_displs, total = _node_cell_recv_layout(recv_counts, sizeof(T))
     recv = Vector{T}(undef, total)
-    MPI.API.MPI_Alltoallv_c(
-        send, send_counts, send_displs, datatype,
+    _mpi_alltoallv!(
+        send, send_counts, send_displs,
         recv, recv_counts, recv_displs, datatype, comm,
     )
     recv
