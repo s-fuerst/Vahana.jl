@@ -13,7 +13,12 @@ from dash.dash_table.Format import Format, Group, Scheme
 from analysis import PHASES, PRE_PHASES, POST_PHASES, phases, phase_figure, phase_summary, selected_summary, step_figure, transition_summary, transition_totals
 from fast_reader import load_trace
 from hdf5_reader import _resolve_files
-from event_views import event_table_frame, event_timeline, filter_events
+from event_views import (
+    align_event_timelines,
+    event_table_frame,
+    event_timeline,
+    filter_events,
+)
 
 CARD = {"background": "white", "padding": "16px", "borderRadius": "8px", "marginBottom": "12px"}
 
@@ -486,7 +491,9 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 return event_timeline(filtered, apply_events, Path(path).name)
             except Exception as exc:
                 return go.Figure().add_annotation(text=f"Unable to render timeline: {exc}", showarrow=False)
-        return render(path1), render(path2)
+        first, second = render(path1), render(path2)
+        align_event_timelines(first, second)
+        return first, second
 
     @app.callback(Output("events-table", "page_current"),
                   Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"),

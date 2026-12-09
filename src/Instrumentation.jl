@@ -18,6 +18,7 @@ end
     EK_win_fence
     EK_allgather
     EK_allgatherv
+    EK_diagnostic_barrier
 end
 
 @enum EventLabel begin
@@ -100,6 +101,7 @@ end
     EL_random_exchange_projections
     EL_random_shared_publish
     EL_finish_random
+    EL_barrier
 
     # --- Test-only (test/instrumentation_smoke.jl) ---
     # EL_bench
@@ -130,6 +132,7 @@ const _EVENT_KIND_BY_SYMBOL = Dict{Symbol, EventKind}(
     :win_fence  => EK_win_fence,
     :allgather  => EK_allgather,
     :allgatherv => EK_allgatherv,
+    :diagnostic_barrier => EK_diagnostic_barrier,
 )
 
 const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
@@ -202,6 +205,7 @@ const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
     :random_exchange_projections => EL_random_exchange_projections,
     :random_shared_publish       => EL_random_shared_publish,
     :finish_random               => EL_finish_random,
+    :barrier                     => EL_barrier,
 )
 
 # Per-agent timing accumulator used only when diagnostic instrumentation is
@@ -472,7 +476,7 @@ end
 # `_inst_begin!`/…/`_inst_end!` pairs). `label`/`type` are given exactly once,
 # so begin and end cannot drift apart. Body as do-block:
 #
-#     _inst_phase(sim, :barrier_pre_apply; kind = :barrier) do
+#     _inst_phase(sim, :barrier; kind = :barrier) do
 #         MPI.Barrier(MPI.COMM_WORLD)
 #     end
 #
@@ -553,25 +557,22 @@ end
     sim
 end
 
-# Diagnostic mode: barrier inserted before collectives with payload.
-# High ready_wait -> imbalance of the preceding phase; high collective
-# duration with small bytes -> latency/network. DISTORTS TIMINGS -> for
-# diagnosis only, not for benchmarking.
-@inline function _inst_diag_barrier(sim, label)
-    if instrumentation_enabled()
-        if diagnostics_enabled() 
-            _inst_begin!(sim, label)
-            MPI.Barrier(MPI.COMM_WORLD)
-            _inst_end!(sim, label; kind = :barrier)
-        end
+@inline function _inst_barrier(sim, comm; kind::Symbol = :barrier)
+    _inst_phase(sim, :barrier; kind = kind) do
+        MPI.Barrier(comm)
+    end
+end
+
+# Diagnostic barriers change collective arrival times. Do not benchmark with
+# diagnostics enabled.
+@inline function _inst_diag_barrier(sim)
+    if instrumentation_enabled() && diagnostics_enabled()
+        _inst_barrier(sim, MPI.COMM_WORLD; kind = :diagnostic_barrier)
     end
     nothing
 end
 
-# Uninstrumented pass-through, cf. `_inst_phase`.
-@inline function _inst_diag_barrier(::Nothing, label)
-    nothing
-end
+@inline _inst_diag_barrier(::Nothing) = nothing
 
 # ---------------------------------------------------------------------------
 # HDF5 save/load for the instrumentation event stream
@@ -610,7 +611,7 @@ end
 # Version of the /instrumentation metadata schema (enum-name attributes and
 # format_version). Bump when the /instrumentation layout or the
 # enum-to-integer mapping changes.
-const INST_FORMAT_VERSION = 7
+const INST_FORMAT_VERSION = 8
 
 """Enum member names without their declaration prefix (`EL_`, `EC_`, `EK_`),
 in declaration order"""

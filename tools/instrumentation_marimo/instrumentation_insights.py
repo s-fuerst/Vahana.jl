@@ -144,7 +144,12 @@ def reader(Any, Path, h5py, np, pl, re):
             "agent_sum_sq_lo": bulk["agent_sum_sq_lo"].astype(np.int64),
             "gc_pause_ns": bulk["gc_pause_ns"].astype(np.int64),
             "source_file": source_file,
-        }).with_columns(pl.col("label").str.starts_with("ready_wait_").alias("diag"))
+        }).with_columns(
+            (
+                pl.col("label").str.starts_with("ready_wait_")
+                | (pl.col("kind") == "diagnostic_barrier")
+            ).alias("diag")
+        )
         return frame
 
 
@@ -562,6 +567,7 @@ def phase_durations(events, np, pl):
         (pl.col("context") == "apply")
         & (pl.col("label") != "apply_total")
         & ~pl.col("label").str.starts_with("barrier")
+        & ~pl.col("diag")
     ).with_columns(
         (pl.col("start_ns") + pl.col("dur_ns")).alias("_end_ns"),
         (pl.col("gc_pause_ns") / 1_000_000.0).alias("gc_ms"),

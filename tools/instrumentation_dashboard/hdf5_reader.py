@@ -196,17 +196,24 @@ def load_instrumentation_hdf5(filename: str | Path) -> pd.DataFrame:
                 rank = int(raw["rank"]) if has_rank else _legacy_rank(index, group.attrs, rank_from_filename)
                 hi = int(raw["agent_sum_sq_hi"])
                 lo = int(raw["agent_sum_sq_lo"])
+                label = _enum_name(raw["label"], labels, "label")
+                kind = _enum_name(raw["kind"], kinds, "kind")
+                diag = (
+                    bool(raw["diag"]) if "diag" in fields
+                    else kind == "diagnostic_barrier"
+                    or label.startswith("ready_wait_")
+                )
                 rows.append({
-                    "label": _enum_name(raw["label"], labels, "label"),
+                    "label": label,
                     "label_id": int(raw["label"]),
                     "caller": _decode_fixed_string(raw["caller"]),
                     "type": _decode_fixed_string(raw["type"]),
                     "context": _enum_name(raw["context"], contexts, "context"),
-                    "kind": _enum_name(raw["kind"], kinds, "kind"),
+                    "kind": kind,
                     "rank": rank,
                     "transition_nr": int(raw["transition_nr"]),
                     "items": int(raw["items"]),
-                    "diag": bool(raw["diag"]) if "diag" in fields else _enum_name(raw["label"], labels, "label").startswith("ready_wait_"),
+                    "diag": diag,
                     "start_ns": int(raw["start_ns"]),
                     "dur_ns": int(raw["dur_ns"]),
                     "send_items": int(raw["send_items"]),

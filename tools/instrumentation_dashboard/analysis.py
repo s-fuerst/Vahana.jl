@@ -51,7 +51,11 @@ def _selected_phase_rows(data: pd.DataFrame, selected: list[str]):
 
 def phases(events: pd.DataFrame) -> pd.DataFrame:
     """Reproduce notebook phase aggregates; exclude barriers and avoid nested local double counts."""
-    app = events[(events.context == "apply") & (events.label != "apply_total") & ~events.label.str.startswith("barrier")].copy()
+    app = events[
+        events.context.eq("apply")
+        & events.label.ne("apply_total")
+        & ~events.label.str.startswith(("barrier", "ready_wait_"))
+    ].copy()
     columns = ["transition_nr", "rank", "phase", "duration_ms", "gc_ms"]
     if app.empty:
         return pd.DataFrame(columns=columns)
@@ -128,7 +132,11 @@ def transition_summary(events: pd.DataFrame, all_names: list[str], phase: str | 
     comm = events[events.context == "apply"].groupby("caller")[["send_bytes", "recv_bytes"]].sum() / (1024 ** 2)
     comm.columns = ["Apply sent (MiB)", "Apply received (MiB)"]
     apply_calls = events.loc[events.label == "apply_total", ["transition_nr", "rank", "caller"]].drop_duplicates()
-    barrier_events = events[(events.context == "apply") & events.label.str.startswith("barrier")]
+    barrier_events = events[
+        events.context.eq("apply")
+        & events.label.str.startswith("barrier")
+        & events.kind.ne("diagnostic_barrier")
+    ]
     barriers = barrier_events.groupby(["transition_nr", "rank"], as_index=False).duration_ms.sum()
     per_rank = apply_calls.merge(barriers, on=["transition_nr", "rank"], how="left")
     per_rank["duration_ms"] = per_rank.duration_ms.fillna(0)

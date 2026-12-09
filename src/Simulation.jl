@@ -573,6 +573,10 @@ function _free_memory!(sim)
             MPI.free(shmdiedwin)
             windows(sim, T).shmdied = nothing
         end
+        field = simfield(sim, T)
+        empty!(field.shmstate)
+        empty!(field.shmdied)
+        field.nextid = AgentNr(1)
         init_field!(sim, T)
     end       
     for T in sim.typeinfos.edges_types
@@ -893,9 +897,7 @@ function apply!(sim::Simulation,
         end
     end
 
-    _inst_phase(sim, :barrier_pre_apply; kind = :barrier) do
-        MPI.Barrier(MPI.COMM_WORLD)
-    end
+    _inst_barrier(sim, MPI.COMM_WORLD)
 
     for (call_idx, C) in enumerate(call)
         with_logger(sim) do
@@ -920,9 +922,7 @@ function apply!(sim::Simulation,
         _log_debug(sim, "<End> tf_call!")
     end
     
-    _inst_phase(sim, :barrier_post_apply; kind = :barrier) do
-        MPI.Barrier(MPI.COMM_WORLD)
-    end
+    _inst_barrier(sim, MPI.COMM_WORLD)
 
     for runtime in runtimes
         if runtime isa RandomNeighborhoodRuntime

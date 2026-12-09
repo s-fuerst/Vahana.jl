@@ -13,7 +13,12 @@ import pandas as pd
 
 from analysis import PHASES, PRE_PHASES, POST_PHASES, phases, step_figure, phase_figure, selected_summary, transition_summary, transition_totals
 from dashboard import create_dashboard, get_trace, parse_step_range, scan_directory, scope_steps
-from event_views import event_table_frame, event_timeline, filter_events
+from event_views import (
+    align_event_timelines,
+    event_table_frame,
+    event_timeline,
+    filter_events,
+)
 from fast_reader import load_trace
 from hdf5_reader import load_instrumentation_hdf5
 from dash import no_update
@@ -38,6 +43,8 @@ class CellListTraceTests(unittest.TestCase):
             row("cell_exchange", 2, 4, mib, 2 * mib),
             row("cell_shared_alloc", 6, 4),
             row("cell_index_fill", 10, 2), row("cell_publish", 12, 2),
+            dict(row("barrier", 12, 1), kind="barrier"),
+            dict(row("barrier", 13, 1), kind="diagnostic_barrier"),
             row("transition", 14, 4), row("finish_spatial", 18, 2),
         ])
         data = phases(events)
@@ -47,7 +54,7 @@ class CellListTraceTests(unittest.TestCase):
         selected = ["prepare_spatial", "cell_exchange", "cell_publish"]
         result = transition_summary(events, ["cell"], selected, data).iloc[0]
         self.assertEqual(result["Mean phase (ms)"], 14)
-        self.assertEqual(result["Mean apply barrier (ms)"], 0)
+        self.assertEqual(result["Mean apply barrier (ms)"], 1)
         self.assertEqual(result["Apply sent (MiB)"], 1)
         self.assertEqual(result["Apply received (MiB)"], 2)
         details = filter_events(events, ["cell"], ["cell_exchange"], [0], None)
@@ -392,6 +399,39 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(traces["zero"].customdata[0][8], 0)
         self.assertEqual(traces["inner"].customdata[0][8], 1)
         self.assertLess(list(fig.data).index(traces["outer"]), list(fig.data).index(traces["inner"]))
+
+    def test_timeline_comparison_uses_shared_scale_and_colors(self):
+        def row(label, start, duration):
+            return {
+                "label": label, "rank": 0, "transition_nr": 1, "step": 1,
+                "caller": "move", "context": "apply",
+                "start_ns": start * 1_000_000,
+                "dur_ns": duration * 1_000_000,
+                "duration_ms": duration,
+                "gc_pause_ns": 1_000_000,
+            }
+
+        def timeline(length, labels):
+            applies = pd.DataFrame([row("apply_total", 0, length)])
+            events = pd.DataFrame([
+                row(label, i + 1, 1) for i, label in enumerate(labels)
+            ])
+            return event_timeline(events, applies)
+
+        first = timeline(10, ["aaa", "work", "barrier_post_apply"])
+        second = timeline(30, ["work", "barrier"])
+        align_event_timelines(first, second)
+
+        self.assertEqual(first.layout.xaxis.range, second.layout.xaxis.range)
+        self.assertEqual(first.layout.xaxis.range[0], 0)
+        self.assertGreaterEqual(first.layout.xaxis.range[1], 30)
+        self.assertEqual(first.layout.margin, second.layout.margin)
+
+        first_colors = {bar.name: bar.marker.color for bar in first.data}
+        second_colors = {bar.name: bar.marker.color for bar in second.data}
+        for name in ("work", "work GC", "barrier", "barrier GC"):
+            self.assertEqual(first_colors[name], second_colors[name])
+        self.assertNotIn("barrier_post_apply", first_colors)
 
     def test_timeline_multiple_transitions(self):
         def row(label, rank, start, duration, step, nr):

@@ -9,6 +9,52 @@ from plotly.colors import qualitative
 from analysis import PHASES
 
 
+BARRIER_COLOR = "#6A4C93"
+APPLY_CONTEXT = "apply_total (context)"
+LEGACY_BARRIERS = {
+    "barrier_pre_apply",
+    "barrier_post_apply",
+    "barrier_pre_distribute",
+    "barrier_post_distribute",
+}
+
+
+def _timeline_colors(labels):
+    palette = qualitative.Plotly
+    other_labels = sorted(set(labels) - {"barrier", APPLY_CONTEXT})
+    return {
+        "barrier": BARRIER_COLOR,
+        **{label: palette[i % len(palette)]
+           for i, label in enumerate(other_labels)},
+    }
+
+
+def align_event_timelines(first: go.Figure, second: go.Figure) -> None:
+    """Give two populated timelines the same time scale and color mapping."""
+    if first.data and second.data:
+        bars = (*first.data, *second.data)
+        colors = _timeline_colors(bar.legendgroup for bar in bars)
+        for bar in bars:
+            if bar.legendgroup in colors:
+                bar.marker.color = colors[bar.legendgroup]
+
+        left = min(0.0, min(min(bar.base) for bar in bars))
+        right = max(
+            max(start + width for start, width in zip(bar.base, bar.x))
+            for bar in bars
+        )
+        padding = 0.02 * (right - left) if right > left else 1.0
+
+        for figure in (first, second):
+            figure.update_xaxes(
+                range=[left, right + padding], autorange=False,
+                automargin=False,
+            )
+            figure.update_yaxes(automargin=False)
+            # Legends of different widths must not resize the plot area.
+            figure.update_layout(margin=dict(l=90, r=230, autoexpand=False))
+
+
 def filter_events(events: pd.DataFrame, names: list[str], selected_phases: list[str],
                   ranks: list[int], bounds: tuple[int, int] | None) -> pd.DataFrame:
     """Filter by selected calls, ranks and steps; restrict details to selected phase intervals.
@@ -143,8 +189,13 @@ def event_timeline(events: pd.DataFrame, apply_events: pd.DataFrame, trace_name:
         details = details[details['rank'].isin(origins.index)].copy()
         details["start_ms"] = (details.start_ns - details['rank'].map(origins)) / 1e6
         details["depth"] = _interval_depths(details)
+        barrier = (
+            details.label.isin(LEGACY_BARRIERS)
+            | details.label.str.startswith("ready_wait_", na=False)
+        )
+        details.loc[barrier, "label"] = "barrier"
         labels = sorted(details.label.unique())
-        colors = {label: qualitative.Plotly[index % len(qualitative.Plotly)] for index, label in enumerate(labels)}
+        colors = _timeline_colors(labels)
         first_starts = details.groupby("label").start_ms.min()
         legend_order = sorted(labels, key=lambda label: (first_starts[label], label))
         legend_ranks = {label: index for index, label in enumerate(legend_order)}

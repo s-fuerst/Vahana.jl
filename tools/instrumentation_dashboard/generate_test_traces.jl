@@ -31,13 +31,10 @@ function second_step(a, id, sim)
 end
 
 function check_geometry(sim, id, name)
-    ids = geom_neighborids(sim, id, name)
-    states = geom_neighborstates(sim, id, name)
-    pairs = geom_neighbors(sim, id, name)
+    ids = collect(geom_neighborids(sim, id, name))
+    states = collect(geom_neighborstates(sim, id, name))
+    pairs = collect(geom_neighbors(sim, id, name))
     @assert !isempty(ids)
-    @assert ids == collect(geom_neighborids_iter(sim, id, name))
-    @assert states == collect(geom_neighborstates_iter(sim, id, name))
-    @assert pairs == collect(geom_neighbors_iter(sim, id, name))
     @assert pairs == collect(zip(ids, states))
     visits[name] += 1
     nothing
@@ -58,12 +55,10 @@ function auto_query(a, id, sim)
 end
 
 function random_projected(a, id, sim)
-    ids = random_neighborids(sim, id, :projected)
-    states = random_neighborstates(sim, id, :projected)
-    pairs = random_neighbors(sim, id, :projected)
-    iter = random_neighbors_iter(sim, id, :projected)
+    ids = collect(random_neighborids(sim, id, :projected))
+    states = collect(random_neighborstates(sim, id, :projected))
+    pairs = collect(random_neighbors(sim, id, :projected))
     @assert length(ids) == 3
-    @assert pairs == collect(iter)
     @assert pairs == collect(zip(ids, states))
     visits[:projected] += 1
     nothing
@@ -111,9 +106,9 @@ definition = GeometricNeighborhood(
     position_func=position, radius=5.0, project=projection,
 )
 
-# More than 65,536 cells forces the adaptive decision at preparation.
+# More than 1,000,000 cells triggers layout selection at preparation.
 auto_definition = GeometricNeighborhood(
-    ContinuousSpace(((0.0, 300.0), (0.0, 300.0))), A1, A1;
+    ContinuousSpace(((0.0, 1100.0), (0.0, 1100.0))), A1, A1;
     position_func=position, radius=1.0, project=projection,
 )
 
@@ -146,5 +141,20 @@ enable_instrumentation(false)
 
 @assert all(count > 0 for count in values(visits))
 println("rank ", mpi.rank, " callback counts: ", visits)
+events = sim.instrumentation.events
+for label in (Vahana.EL_cell_publish, Vahana.EL_random_shared_publish)
+    publications = filter(e -> e.label == label, events)
+    @assert !isempty(publications)
+    for parent in publications
+        nested = count(events) do e
+            e.label == Vahana.EL_barrier &&
+                e.kind == Vahana.EK_barrier &&
+                e.transition_nr == parent.transition_nr &&
+                e.start_ns >= parent.start_ns &&
+                e.start_ns + e.dur_ns <= parent.start_ns + parent.dur_ns
+        end
+        @assert nested == 1
+    end
+end
 write_instrumentation(sim)
 finish_simulation!(sim)

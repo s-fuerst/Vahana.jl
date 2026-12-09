@@ -3,6 +3,62 @@
 
 @inline memcpy!(dst, src, n) = ccall(:memcpy, Cvoid, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), dst, src, n)
 
+_agent_window_needs_resize(n, capacity) =
+    n > capacity || n < cld(capacity, 2)
+
+function _publish_agent_window!(
+    sim, label, ::Type{A}, oldwin, oldsegments::Vector{Vector{T}},
+    src::Vector{T}; tail_value::Union{Nothing,T} = nothing,
+) where {A,T}
+    slot = mpi.shmrank + 1
+    n = length(src)
+    capacity = oldwin === nothing ? 0 : length(oldsegments[slot])
+    resize_here = _agent_window_needs_resize(n, capacity)
+
+    _inst_phase(sim, label, A; kind = :win_fence) do
+        rebuild = if oldwin === nothing
+            true
+        else
+            MPI.Allreduce(resize_here, |, mpi.shmcomm)
+        end
+
+        win, segments = if rebuild
+            if oldwin !== nothing
+                MPI.free(oldwin)
+            end
+            reserved = resize_here ? n + cld(n, 20) : capacity
+            newwin, local_segment = MPI.Win_allocate_shared(
+                Array{T}, reserved, mpi.shmcomm,
+            )
+            newsegments = [
+                i == slot ? local_segment : shared_array(T, newwin, i - 1)
+                for i in 1:mpi.shmsize
+            ]
+            newwin, newsegments
+        else
+            oldwin, oldsegments
+        end
+
+        buffer = segments[slot]
+        if n > 0
+            memcpy!(buffer, src, n * sizeof(T))
+        end
+        if tail_value !== nothing && n < length(buffer)
+            fill!(view(buffer, n + 1:length(buffer)), tail_value)
+        end
+        MPI.Win_fence(0, win)
+
+        snapshot = if n == length(buffer)
+            buffer
+        elseif n == 0
+            T[]
+        else
+            unsafe_wrap(Vector{T}, pointer(buffer), n)
+        end
+        win, snapshot, segments
+    end
+end
+
 function construct_agent_methods(T::DataType, typeinfos, simsymbol)
     attr = typeinfos.nodes_attr[T]
     # in the case that the AgentType is stateless, we only check
@@ -327,6 +383,15 @@ function construct_agent_methods(T::DataType, typeinfos, simsymbol)
             ! sim.initialized ||
             ! $independent
 
+        # An empty rebuild can leave an Independent type with old capacity.
+        if $independent && !$stateless &&
+            isempty(@readstate($T)) && isempty(@writestate($T)) &&
+            get(nodes_attrs(sim, $T), :writeable, false) &&
+            @windows($T).shmstate !== nothing
+            slot = mpi.shmrank + 1
+            must_copy_mem |= !isempty(@agent($T).shmstate[slot])
+        end
+
         # copy_mem needs collective calls, so if one rank want to
         # copy_mem, all must participate
         must_copy_mem = _inst_phase(sim, :allreduce_mustcopy, $T;
@@ -391,33 +456,21 @@ function construct_agent_methods(T::DataType, typeinfos, simsymbol)
         end
 
         if ! $stateless && must_copy_mem
-            if $independent && sim.initialized
+            if $independent && sim.initialized && !isempty(@readstate($T))
                 _inst_phase(sim, :memcpy_state, $T) do
                     memcpy!(@writestate($T), @readstate($T),
                             length(@readstate($T)) * sizeof($T))
                 end
             end
-            
-            # Win_allocate_shared + memcpy + Win_fence bundled in one
-            # `:win_shmstate` event (kind `:win_fence`)
-            sarr = _inst_phase(sim, :win_shmstate, $T; kind = :win_fence) do
-                if ! isnothing(@windows($T).shmstate)
-                    MPI.free(@windows($T).shmstate)
-                end
-                (@windows($T).shmstate, sarr) = 
-                    MPI.Win_allocate_shared(Array{$T},
-                                            length(@writestate($T)),
-                                            mpi.shmcomm)
 
-                memcpy!(sarr, @writestate($T),
-                        length(@writestate($T)) * sizeof($T))
-                
-                MPI.Win_fence(0, @windows($T).shmstate)
-                sarr
-            end
-            @readstate($T) = sarr
+            win, snapshot, segments = _publish_agent_window!(
+                sim, :win_shmstate, $T, @windows($T).shmstate,
+                @agent($T).shmstate, @writestate($T),
+            )
+            @windows($T).shmstate = win
+            @readstate($T) = snapshot
+            @agent($T).shmstate = segments
 
-            # maybe the state has change, so we must clear the cache 
             empty!(@agent($T).foreignstate)
         elseif $stateless
             # for stateless T this is a fast operation (25 ns), and
@@ -434,34 +487,14 @@ function construct_agent_methods(T::DataType, typeinfos, simsymbol)
         # call the new agent already in the same iteration.
         # So we have no seperate handling for the indepent case for
         # the died vector.
-        if $mortal 
-            sarr = _inst_phase(sim, :win_shmdied, $T; kind = :win_fence) do
-                if ! isnothing(@windows($T).shmdied)
-                    MPI.free(@windows($T).shmdied)
-                end
-                (@windows($T).shmdied, sarr) = 
-                    MPI.Win_allocate_shared(Array{Bool},
-                                            length(@writedied($T)),
-                                            mpi.shmcomm)
-            
-                memcpy!(sarr, @writedied($T),
-                        length(@writedied($T)) * sizeof(Bool))
-                
-                MPI.Win_fence(0, @windows($T).shmdied)
-                sarr
-            end
-            @readdied($T) = sarr
-        end
-        
-        if ! $stateless && must_copy_mem
-            @agent($T).shmstate =
-                [ shared_array($T, @windows($T).shmstate, i - 1)
-                  for i in 1:mpi.shmsize ]
-        end
         if $mortal
-            @agent($T).shmdied =
-                [ shared_array(Bool, @windows($T).shmdied, i - 1)
-                  for i in 1:mpi.shmsize ]
+            win, snapshot, segments = _publish_agent_window!(
+                sim, :win_shmdied, $T, @windows($T).shmdied,
+                @agent($T).shmdied, @writedied($T); tail_value = true,
+            )
+            @windows($T).shmdied = win
+            @readdied($T) = snapshot
+            @agent($T).shmdied = segments
         end
         # for the reusable vector, we merge the new reuseable indices
         # (from agent died in this transition) with the unused indicies that

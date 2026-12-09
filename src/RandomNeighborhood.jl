@@ -466,7 +466,7 @@ function _node_shared_random_pool(
         (ids.window, projections.window)
     end
     _inst_phase(sim, :random_shared_publish, T) do
-        _publish_shared_windows(windows, comm)
+        _publish_shared_windows(sim, windows, comm)
     end
     pool = (ids.values, projections === nothing ? nothing : projections.values)
     rank_offsets = rank_lookup ? displs : nothing
@@ -482,7 +482,7 @@ function _node_shared_random_exchange!(
     datatype = MPI.Datatype(V)
     sent = length(send) * (mpi.size ÷ mpi.shmsize)
     received = recv === nothing ? 0 : length(recv)
-    _inst_diag_barrier(sim, :ready_wait_join_values)
+    _inst_diag_barrier(sim)
     _inst_phase(sim, label, T; kind=:alltoallv, si=sent, ri=received,
                 sb=sent * sizeof(V), rb=received * sizeof(V)) do
         _mpi_alltoallv!(

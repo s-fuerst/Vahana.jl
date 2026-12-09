@@ -951,7 +951,7 @@ function _node_cell_build_prepared(
         (records.window, offsets.window, cell_keys.window)
     end
     _inst_phase(sim, :cell_publish) do
-        _publish_shared_windows(windows, comm)
+        _publish_shared_windows(sim, windows, comm)
     end
 
     if cell_keys === nothing

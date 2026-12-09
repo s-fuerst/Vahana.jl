@@ -38,9 +38,9 @@ function _allocate_shared_buffer(::Type{T}, n::Int, comm) where {T}
     SharedBuffer(window, values)
 end
 
-function _publish_shared_windows(windows, comm)
+function _publish_shared_windows(sim, windows, comm)
     foreach(MPI.Win_sync, windows)
-    MPI.Barrier(comm)
+    _inst_barrier(sim, comm)
     foreach(MPI.Win_sync, windows)
     nothing
 end
@@ -67,9 +67,7 @@ function distribute!(sim, sendmap::Dict{AgentID, ProcessID})
     # all agent and edgetypes
     foreach(prepare_write!(sim, [], []), [ node_types; edge_types ])
 
-    _inst_phase(sim, :barrier_pre_distribute; kind = :barrier) do
-        MPI.Barrier(MPI.COMM_WORLD)
-    end
+    _inst_barrier(sim, MPI.COMM_WORLD)
     disable_transition_checks(sim, true)
     
     # we also reset the nextid count to 1 for every nodetype
@@ -140,9 +138,7 @@ function distribute!(sim, sendmap::Dict{AgentID, ProcessID})
 
     # finish everything and return the idmapping
     disable_transition_checks(sim, false)
-    _inst_phase(sim, :barrier_post_distribute; kind = :barrier) do
-        MPI.Barrier(MPI.COMM_WORLD)
-    end
+    _inst_barrier(sim, MPI.COMM_WORLD)
     foreach(T -> finish_distribute!(sim, T), node_types)
 
     _inst_end!(sim, :distribute)
@@ -206,7 +202,7 @@ function sendagents!(sim, perPE::Vector{Vector{AgentID}}, T::DataType)
     # with this information we can prepare the receive buffer
     recvbuf = MPI.VBuffer(ST(undef, sum(recvNumElems)), recvNumElems)
     # and then transfer the {AgentID,T (AgentState)} tuples.
-    _inst_diag_barrier(sim, :ready_wait_agent_init_alltoallv)
+    _inst_diag_barrier(sim)
     _inst_phase(sim, :agent_init_alltoallv, T; kind = :alltoallv,
                 si = length(sendbuf.data), ri = length(recvbuf.data),
                 sb = length(sendbuf.data) * sizeof(eltype(sendbuf.data)),
@@ -291,7 +287,7 @@ function construct_mpi_agent_methods(T::DataType, attr, simsymbol, mortal)
                                       recvNumElems)
 
                 # transmit the AgentIDs itself
-                _inst_diag_barrier(sim, :ready_wait_agent_alltoallv_ids)
+                _inst_diag_barrier(sim)
                 _inst_phase(sim, :agent_alltoallv_ids, $T; kind = :alltoallv,
                             si = sum(sendNumElems), ri = sum(recvNumElems),
                             sb = sum(sendNumElems) * sizeof(AgentID),
@@ -333,7 +329,7 @@ function construct_mpi_agent_methods(T::DataType, attr, simsymbol, mortal)
                 end
                 recvbuf = VBuffer(recv, sendNumElems)
 
-                _inst_diag_barrier(sim, :ready_wait_agent_alltoallv_state)
+                _inst_diag_barrier(sim)
                 _inst_phase(sim, :agent_alltoallv_state, $T; kind = :alltoallv,
                             si = length(send), ri = length(recv),
                             sb = length(send) * sizeof(eltype(send)),
@@ -483,7 +479,7 @@ function construct_mpi_edge_methods(T::DataType, typeinfos, simsymbol, CE)
                               recvNumElems)
 
         # transmit the edges itself
-        _inst_diag_barrier(sim, :ready_wait_edge_add_alltoallv)
+        _inst_diag_barrier(sim)
         _inst_phase(sim, :edge_add_alltoallv, $T; kind = :alltoallv,
                     si = length(sendbuf.data), ri = length(recvbuf.data),
                     sb = length(sendbuf.data) * sizeof(eltype(sendbuf.data)),
@@ -573,7 +569,7 @@ function construct_mpi_edge_methods(T::DataType, typeinfos, simsymbol, CE)
                               recvNumElems)
 
         # transmit the information about the removed edge itself
-        _inst_diag_barrier(sim, :ready_wait_edge_remove_alltoallv)
+        _inst_diag_barrier(sim)
         _inst_phase(sim, :edge_remove_alltoallv, $T; kind = :alltoallv,
                     si = length(sendbuf.data), ri = length(recvbuf.data),
                     sb = length(sendbuf.data) * sizeof(eltype(sendbuf.data)),
@@ -649,7 +645,7 @@ function _join_layout(sizes::Vector{Int64})
 end
 
 function _join_sizes(local_size::Int64, sim, type)
-    _inst_diag_barrier(sim, :ready_wait_join_sizes)
+    _inst_diag_barrier(sim)
     _inst_phase(sim, :join_sizes, type; kind = :allgather,
                 si = 1, ri = mpi.size,
                 sb = sizeof(Int64), rb = mpi.size * sizeof(Int64)) do
@@ -694,7 +690,7 @@ function join(vec::Vector{T}; sim = nothing, label = nothing, type = Nothing) wh
     datatype = MPI.Datatype(T)
     send_count = counts[mpi.rank + 1]
 
-    _inst_diag_barrier(sim, :ready_wait_join_values)
+    _inst_diag_barrier(sim)
     _inst_phase(sim, :join_values, type; kind = :allgatherv,
                 si = local_size, ri = total,
                 sb = local_size * sizeof(T), rb = total * sizeof(T)) do

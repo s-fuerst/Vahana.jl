@@ -52,8 +52,6 @@ end
     # the model has no `step` global -> step is -1 in every event
     @test all(e -> e.step == -1, ev)
     @test length(filter(e -> e.label == Vahana.EL_apply_total, ev)) == 2
-    @test length(filter(e -> e.label == Vahana.EL_barrier_pre_apply, ev)) == 2
-    @test length(filter(e -> e.label == Vahana.EL_barrier_post_apply, ev)) == 2
     @test length(filter(e -> e.label == Vahana.EL_transition, ev)) == 2
     @test isempty(sim.instrumentation.stack)
 
@@ -63,6 +61,16 @@ end
     @test length(tnrs) == 2
     for rec_tnr in tnrs
         rec = filter(e -> e.transition_nr == rec_tnr, ev)
+        barriers = sort(
+            filter(e -> e.label == Vahana.EL_barrier, rec);
+            by = e -> e.start_ns,
+        )
+        before, after = barriers
+        @test length(barriers) == 2
+        @test all(e -> e.kind == Vahana.EK_barrier, barriers)
+        transition = only(filter(e -> e.label == Vahana.EL_transition, rec))
+        @test before.start_ns + before.dur_ns <= transition.start_ns
+        @test transition.start_ns + transition.dur_ns <= after.start_ns
         top = only(filter(e -> e.label == Vahana.EL_apply_total, rec))
         @test !isempty(String(top.caller))
         @test top.context == Vahana.EC_apply
@@ -301,12 +309,9 @@ end
     @test empty_event.items == 0
 
     # diagnostic mode inserts a barrier before the payload collectives
-    @test !isempty(filter(e -> e.label == Vahana.EL_ready_wait_edge_add_alltoallv, rec3))
-    for e in filter(x -> x.label in
-                     (Vahana.EL_ready_wait_edge_add_alltoallv,
-                      Vahana.EL_ready_wait_edge_remove_alltoallv), rec3)
-        @test e.kind == Vahana.EK_barrier
-    end
+    diagnostic = filter(e -> e.kind == Vahana.EK_diagnostic_barrier, rec3)
+    @test !isempty(diagnostic)
+    @test all(e -> e.label == Vahana.EL_barrier, diagnostic)
 
     # 7) with_edge in a fresh simulation (edge read buffers must not be
     # consumed by a preceding non-with_edge apply! on the same simulation)
@@ -588,8 +593,9 @@ end
     @test length(filter(e -> e.label == Vahana.EL_join_values, dist_ev)) == 2
 
     # barrier events
-    @test length(filter(e -> e.label == Vahana.EL_barrier_pre_distribute, init_ev)) == 1
-    @test length(filter(e -> e.label == Vahana.EL_barrier_post_distribute, init_ev)) == 1
+    init_barriers = filter(e -> e.label == Vahana.EL_barrier, init_ev)
+    @test length(init_barriers) == 2
+    @test all(e -> e.kind == Vahana.EK_barrier, init_barriers)
 
     # raster_bcast
     @test length(filter(e -> e.label == Vahana.EL_raster_bcast, init_ev)) == 1
