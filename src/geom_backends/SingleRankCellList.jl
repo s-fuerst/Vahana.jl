@@ -37,99 +37,12 @@ function geom_validate_backend(registration::SingleRankCellRegistration)
     nothing
 end
 
-struct LocalCellDensePrepared{R} <: DenseCellSnapshot{R}
-    # Neighbor records in cell order.
-    records::Vector{R}
-    # One offset per cell, followed by a final sentinel.
-    offsets::Vector{Int}
-end
-
-struct LocalCellSparsePrepared{R} <: SparseCellSnapshot{R}
-    # Neighbor records in cell order.
-    records::Vector{R}
-    # Sorted keys of occupied cells.
-    keys::Vector{UInt64}
-    # Record offsets and sentinel, then optional prefix starts and sentinel.
-    offsets::Vector{Int}
-    # Bits to discard from a cell key, or -1 without a prefix directory.
-    prefix_shift::Int
-end
-
 function geom_prepared_type(registration::SingleRankCellRegistration)
     R = _node_cell_record_type(registration)
     _cell_list_prepared_type(
         registration.backend.cell_index,
         LocalCellDensePrepared{R}, LocalCellSparsePrepared{R},
     )
-end
-
-# Convert per-cell counts to write cursors in the final record array.
-function _local_cell_dense_offsets!(input, max_cell_id)
-    (; keys, counts) = input
-    offsets = zeros(Int, Int(max_cell_id) + 2)
-    for i in eachindex(keys)
-        offsets[Int(keys[i]) + 1] = counts[i]
-    end
-    pos = 1
-    for i in eachindex(offsets)
-        count = offsets[i]
-        offsets[i] = pos
-        pos += count
-    end
-    for i in eachindex(keys)
-        counts[i] = offsets[Int(keys[i]) + 1]
-    end
-    offsets
-end
-
-function _local_cell_sparse_offsets!(input, max_cell_id)
-    (; keys, counts) = input
-    nkeys = length(keys)
-    sorted_keys = similar(keys)
-    shift, prefix_length = _node_cell_prefix_plan(max_cell_id, nkeys)
-    sentinel = nkeys + 1
-    offsets = Vector{Int}(undef, sentinel + prefix_length)
-    pos = 1
-    for (i, slot) in enumerate(sortperm(keys))
-        sorted_keys[i] = keys[slot]
-        offsets[i] = pos
-        count = counts[slot]
-        counts[slot] = pos
-        pos += count
-    end
-    offsets[sentinel] = pos
-    if prefix_length > 0
-        _node_cell_fill_prefix!(
-            view(offsets, (sentinel + 1):length(offsets)), sorted_keys,
-            UInt64(0), max_cell_id + UInt64(1), 1, sentinel, shift,
-        )
-        offsets[end] = sentinel
-    end
-    (sorted_keys, offsets, shift)
-end
-
-# Keep the original order of records with the same cell key.
-function _local_cell_scatter!(input::NodeCellLocal)
-    (; slots, counts, records) = input
-    ordered = similar(records)
-    for i in eachindex(records)
-        slot = slots[i]
-        ordered[counts[slot]] = records[i]
-        counts[slot] += 1
-    end
-    ordered
-end
-
-function _local_cell_build!(input::NodeCellLocal, max_cell_id, layout)
-    if layout === :dense
-        offsets = _local_cell_dense_offsets!(input, max_cell_id)
-        LocalCellDensePrepared(_local_cell_scatter!(input), offsets)
-    else
-        keys, offsets, shift = _local_cell_sparse_offsets!(input, max_cell_id)
-        LocalCellSparsePrepared(
-            _local_cell_scatter!(input), keys, offsets, shift,
-        )
-    end
 end
 
 function geom_prepare!(sim, runtime::SingleRankCellRuntime)

@@ -1189,3 +1189,4 @@ end
 
 include("geometric_query_regressions.jl")
 include("single_rank_cell_list.jl")
+include("cell_halo.jl")

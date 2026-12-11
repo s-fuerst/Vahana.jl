@@ -30,16 +30,18 @@ selection or new partitioners in this work package.
   include it from `src/Vahana.jl`. Use the existing typed runtime and
   preparation hooks. Leave the existing backends' behavior unchanged.
 - Reuse the common cell geometry, conservative stencils and record types.
-  Start with a sparse local index built in ordinary arrays. Reuse the
-  builder from `SingleRankCellList` without lifting that backend's
-  single-rank restriction. Keep any extraction of shared helpers small.
+  Support `cell_index=:auto` (the default), `:sparse`, and `:dense`
+  from the first version. Both layouts use ordinary rank-local arrays.
+  Reuse the local builder and the dense index size checks from
+  `SingleRankCellList` without lifting that backend's single-rank
+  restriction. Keep any extraction of shared helpers small.
 - Reuse the current iterator, including exact distance checks and
   self-exclusion by ID. Preserve the existing zero-byte projection behavior
   (ID queries only).
 
-**Gate:** Registration and typed runtime construction work on one and
-multiple ranks. The local index produces the same results as the existing
-backends without any remote records.
+**Gate:** Registration and typed runtime construction work for both layouts
+on one and multiple ranks. Without remote records, both layouts produce
+the same results as the existing backends.
 
 ## 2. Collect local demand and supply
 
@@ -98,7 +100,8 @@ The roles are defined per cell and per neighborhood:
 3. Each provider sends the cell's records **directly to the destination
    ranks**, once per record and destination. Each record includes position
    and ID, and the projection if it takes up space. Each destination merges
-   those records with its own records and builds the local index.
+   those records with its own records and builds the selected local index
+   layout. The layout does not affect demand, supply or record routing.
 
 Use a common count exchange and the existing `_mpi_alltoallv!` path for
 variable-length buffers, including its MPI 3.1 fallback. Check sizes and
@@ -116,20 +119,21 @@ a destination, and no record is sent to a rank that did not subscribe.
 
 - In actual `apply!` callbacks, compare IDs and projections against
   `NodeSharedCellList` and a brute-force reference on small fixtures. Ignore
-  result order. Cover overlapping types, co-located agents, exact-radius
-  hits, the supported spaces and metrics, periodic seams, zero-byte
-  projections and repeated preparation after agents move between cells.
+  result order. Check both halo index layouts. Cover overlapping types,
+  co-located agents, exact-radius hits, the supported spaces and metrics,
+  periodic seams, zero-byte projections and repeated preparation after
+  agents move between cells.
 - Instrument directory announcements, route replies, counts and record
   traffic separately. Count logical sends once, excluding self, and split
   same-node from inter-node traffic. Measure wall time and peak staging
   memory separately from logical bytes; do not treat logical bytes as NIC
   counters or assume that sparse payloads imply sparse count exchange.
 - Run on at least two physical nodes, initially with one rank per node.
-  Use the same positions, projections, workload and rank placement with
-  spatially mixed, compact and graph-based assignments. Measure the
-  geometric phase separately from graph communication and total apply time.
-  Use `finish_init!` with an explicit partition for controlled comparisons;
-  the new partitioners are not prerequisites.
+  Use the same positions, projections, workload, rank placement and halo
+  index layout with spatially mixed, compact and graph-based assignments.
+  Measure the geometric phase separately from graph communication and total
+  apply time. Use `finish_init!` with an explicit partition for controlled
+  comparisons; the new partitioners are not prerequisites.
 - Keep stress cases with little reuse or high metadata cost. The single-host
   MPI prototype found 11.48 MB versus 0.28 MB of total halo traffic for
   mixed versus compact assignments in the same dense workload. It also

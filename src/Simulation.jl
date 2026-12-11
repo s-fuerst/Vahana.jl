@@ -872,7 +872,7 @@ function apply!(sim::Simulation,
             _random_prepare!(sim, runtime)
         else
             _inst_phase(sim, :prepare_spatial) do
-                runtime.prepared = geom_prepare!(sim, runtime)
+                runtime.prepared = geom_prepare!(sim, runtime, call, with_edge)
             end
         end
     end

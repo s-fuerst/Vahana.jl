@@ -6,6 +6,10 @@ export geom_neighbors, geom_neighborstates, geom_neighborids
 # may communicate via MPI.
 function geom_results end
 
+# Backends that do not use transition selection keep their existing hook.
+geom_prepare!(sim, runtime::NeighborhoodRuntime, call, with_edge) =
+    geom_prepare!(sim, runtime)
+
 @inline function _geom_query_iter(sim, id, name::Symbol, mode)
     runtime = getfield(sim.geom_neighborhoods, name)
 
