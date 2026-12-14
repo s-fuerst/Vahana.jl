@@ -106,6 +106,14 @@ end
     # --- Test-only (test/instrumentation_smoke.jl) ---
     # EL_bench
     # EL_probe
+
+    EL_cell_halo_claims
+    EL_cell_halo_routes
+    EL_cell_halo_records
+    EL_cell_halo_count_exchange
+    EL_cell_halo_payload_exchange
+    EL_cell_halo_intranode
+    EL_cell_halo_internode
 end
 
 # ---------------------------------------------------------------------------
@@ -206,6 +214,13 @@ const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
     :random_shared_publish       => EL_random_shared_publish,
     :finish_random               => EL_finish_random,
     :barrier                     => EL_barrier,
+    :cell_halo_claims => EL_cell_halo_claims,
+    :cell_halo_routes => EL_cell_halo_routes,
+    :cell_halo_records => EL_cell_halo_records,
+    :cell_halo_count_exchange => EL_cell_halo_count_exchange,
+    :cell_halo_payload_exchange => EL_cell_halo_payload_exchange,
+    :cell_halo_intranode => EL_cell_halo_intranode,
+    :cell_halo_internode => EL_cell_halo_internode,
 )
 
 # Per-agent timing accumulator used only when diagnostic instrumentation is
