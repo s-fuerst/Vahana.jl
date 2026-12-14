@@ -3,17 +3,38 @@
 ## Goal and navigation
 
 A local Dash application for exploring instrumentation directly from HDF5. The
-left sidebar switches between **Filters**, **Plots**, **Timelines**, **Events**
-and **Agents**. The directory,
-two selected traces and active trace live in persistent controls outside the
-page sections, so both pages use the same per-browser selection. There is no
-server-global active-run state shared between users.
+left sidebar switches between **Traces**, **Filters**, **Plots**, **Scaling**,
+**Timelines**, **Explorer**, **Events** and **Agents**. The Traces page
+selects one or two runs for all pages. Active-run state is local to the
+browser, not shared between users.
 
-The directory field accepts a server-local path; the directory dropdown browses
-parent and child directories, and Scan discovers `.h5` files containing
+The directory field accepts a server-local path. **Browse directories** stays
+open while navigating parent and child folders. **Rescan** finds files with
 `/instrumentation/events`. Trace selection and scanning are limited to the
 server filesystem; this is a trusted local development tool, not a public file
 browser. Both selectors may point to the same trace.
+
+## Experiment selection
+
+Filename grammar: `<experiment>-nodes<N>-tasks<T>[-key-value…][_job].h5`.
+The experiment name may contain hyphens. Node and task counts are required
+integers. The optional trailing numeric job ID identifies repeat runs rather
+than an experiment parameter. Parameter names must be distinct; additional
+names and values are single hyphen-delimited tokens. A missing parameter is
+shown as **Not set**. Split rank files are represented by their combined path
+when available. **All files · manual** also lists the individual rank files
+and names outside this grammar.
+
+Choose one varying parameter. Both trace selectors use the same values for
+every other parameter. Changing the varying parameter favors configurations
+with multiple available values. Changing a shared field keeps that choice
+and matches as many remaining fields as the available files permit. The
+resolved filenames appear below the controls. **No second trace** turns off
+comparison and switches all single-run views back to Trace 1.
+
+On analysis pages, the same parameter controls appear below the sidebar
+navigation if the entire group fits. For manual file selection, changing the
+experiment or comparison parameter, or smaller screens, use **Traces**.
 
 ## Data and performance
 
@@ -25,15 +46,17 @@ partition attributes, or per-rank filenames. `dashboard.py` caches a bounded
 number of dataframes and phase aggregates by path, file size and modification
 time; filtering and page switches do not reread unchanged files. Cache is
 process-local, not persistent across restarts or shared between workers. The
-browser stores the selected directory, both trace paths and active trace locally
-and restores the two trace paths after a reload when they still exist.
+browser stores the directory, experiment, varying parameter, trace paths and
+active trace locally and restores the selection when the files still exist.
 
 ## Filters and plots
 
 The Filters page holds transition, phase and rank selection tables and the
 step filter; the Plots page holds both plots and the first plot's duration mode.
-Controls remain mounted while hidden so selections persist when switching
-pages. Each table has a non-selectable selected-total row beneath it. The
+All phases start selected. Controls remain mounted while hidden so selections
+persist when switching pages. Plots, timelines, event rows and the agent plot
+are only computed on their respective pages. Each table has a non-selectable
+selected-total row beneath it. The
 transition total sums the displayed per-transition mean and maximum phase times;
 individual maxima may occur in different calls. GC percentages are recomputed
 from underlying events rather than summed.
@@ -43,7 +66,7 @@ selected phases, transitions and steps. For each rank, phase durations are
 summed per call and averaged over recorded calls. The rank summary averages the
 selected rank means; GC share remains weighted by rank-local phase duration.
 
-The transition table contains the union of transition names from both traces;
+The transition table contains the union of names from the selected traces;
 multiple rows can be selected and **Select all** restores all rows. Timing,
 call count and GC share refer to the selected phase in the active trace; the
 communication columns are explicitly **whole-apply**, not phase-specific.
@@ -57,7 +80,7 @@ sum of rank-local phase duration. Communication sums recorded send/receive
 bytes across ranks and apply events and is not guaranteed physical network
 traffic. Missing measurements are displayed as unavailable.
 
-The step plot compares the two traces. If all individual phases are selected,
+The step plot shows one or two runs. If all individual phases are selected,
 it takes the maximum `apply_total` across ranks per selected call. Otherwise,
 it sums selected phase durations per call and rank, then takes the maximum of
 those sums across ranks. Calls are summed per step and optionally accumulated
@@ -78,6 +101,47 @@ field accepts `all`, a single step or inclusive ranges such as `5-7`;
 for multiple steps, tick labels include step and transition name. GC is
 hatched. Missing GC fields cannot be distinguished visually from unhatched
 compute in this plot; do not interpret this as measured zero.
+
+## Strong scaling
+
+**Scaling** appears if at least one selected trace belongs to a family with
+multiple nominal rank counts (`nodes × tasks`). Families require the same
+experiment name and identical values of every other parameter. Manual mode
+can compare families from different experiments. Selecting two members of
+one family marks both files on one curve. The results use the actual number
+of recorded ranks; a discrepancy with the filename is flagged.
+
+Each plotted time is a mean over matching steps, using the step plot's sum
+of maximum rank durations per call. Phase, transition and step filters apply.
+Selecting all ranks means all available ranks on each run; a subset is matched
+by rank ID, so times then describe only the sampled ranks. Missing matches
+are reported, not counted as zero. The x-axis remains the run's full size.
+
+Lines connect medians at equal rank counts. Every file remains a separate
+point and table entry, including repeats and different node placements.
+Speedup uses the median time at the smallest matching rank count as baseline.
+Parallel efficiency divides speedup by the rank-count ratio. Both require
+positive timings and matching call counts by step and transition name.
+A fixed problem size is assumed, not inferred from the events. A bounded
+process-local cache stores summaries keyed by file signature and filters.
+
+## Timeline explorer
+
+Explorer shows one trace at a time. The overview uses the global transition,
+step and rank filters. Each column represents a call, except in Compact
+Timeline mode. Relative duration divides apply duration by the median across
+selected ranks for that call. Missing calls and zero medians leave gaps.
+Only the selected-phase metric uses the phase filter in the overview.
+The compact timeline samples 1,200 equally spaced bin centers over the longest
+rank-local span. It shows the enclosing apply caller, not nested activity.
+Short calls can disappear. Time starts at each rank's first selected call.
+
+Click cells or use the local picker to select detail ranks. The four ranks
+with the longest total selected apply time are initially shown. Presets and
+sorting use that same total, independent of the displayed metric. Details use
+the global phase filter and the original timeline renderer. To keep the page
+responsive, narrow the selection if it exceeds 12 ranks or 40,000 apply events.
+The original Timelines page has no such limits.
 
 ## Timelines and events
 

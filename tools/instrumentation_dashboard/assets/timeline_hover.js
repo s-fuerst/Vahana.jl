@@ -2,13 +2,31 @@
 (function () {
     "use strict";
 
+    const rankIndices = new WeakMap();
+
+    function indicesForRank(ranks, axis, y) {
+        if (!axis._categories || !axis.p2l) return ranks.keys();
+        let groups = rankIndices.get(ranks);
+        if (!groups) {
+            groups = new Map();
+            ranks.forEach((rank, index) => {
+                if (!groups.has(rank)) groups.set(rank, []);
+                groups.get(rank).push(index);
+            });
+            rankIndices.set(ranks, groups);
+        }
+        const row = Math.round(axis.p2l(y - axis._offset));
+        return groups.get(axis._categories[row]) || [];
+    }
+
     function hitTest(traces, xaxis, yaxis, x, y) {
         let best = null;
         const intervals = [];
         traces.forEach(function (trace) {
             if (trace.type !== "bar" || trace.meta === "gc_overlay" || trace.visible === false || trace.visible === "legendonly") return;
             const width = typeof trace.width === "number" ? trace.width : 0.85;
-            (trace.y || []).forEach(function (rank, i) {
+            for (const i of indicesForRank(trace.y || [], yaxis, y)) {
+                const rank = trace.y[i];
                 const start = Array.isArray(trace.base) || ArrayBuffer.isView(trace.base) ? trace.base[i] : (trace.base || 0);
                 const duration = trace.x[i];
                 const category = yaxis.d2c(rank);
@@ -27,9 +45,9 @@
                 // Subpixel events need a small horizontal target to remain hoverable.
                 const padding = Math.max(0, (6 - Math.abs(x2 - x1)) / 2);
                 if (x < Math.min(x1, x2) - padding || x > Math.max(x1, x2) + padding ||
-                    y < Math.min(y1, y2) || y > Math.max(y1, y2)) return;
+                    y < Math.min(y1, y2) || y > Math.max(y1, y2)) continue;
                 if (!best || depth > best.depth) best = interval;
-            });
+            }
         });
         if (best) {
             const path = [best];
@@ -103,7 +121,10 @@
         });
     }
     function attach() {
-        document.querySelectorAll("#timeline-event-plot .js-plotly-plot, #timeline-event-plot-2 .js-plotly-plot")
+        const graphs = ["timeline-event-plot", "timeline-event-plot-2",
+                        "explorer-detail"];
+        document.querySelectorAll(graphs.map(id => `#${id} .js-plotly-plot`)
+            .join(", "))
             .forEach(attachGraph);
     }
     new MutationObserver(attach).observe(document.documentElement, {childList: true, subtree: true});

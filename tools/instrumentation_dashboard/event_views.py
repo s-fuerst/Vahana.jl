@@ -81,21 +81,16 @@ def filter_events(events: pd.DataFrame, names: list[str], selected_phases: list[
     if not selected_phases or filtered.empty:
         return filtered.iloc[0:0]
     filtered = filtered[filtered.context == "apply"].copy()
-    keep = np.zeros(len(filtered), dtype=bool)
     filtered = filtered.reset_index(drop=True)
-    for _, indices in filtered.groupby(["transition_nr", "rank"], sort=False).groups.items():
-        group = filtered.loc[indices]
-        windows = group[group.label.isin(selected_phases)].sort_values("start_ns")
-        if windows.empty:
-            continue
-        starts = windows.start_ns.to_numpy(dtype=np.int64)
-        ends = np.maximum.accumulate(starts + windows.dur_ns.to_numpy(dtype=np.int64))
-        positions = np.searchsorted(starts, group.start_ns.to_numpy(dtype=np.int64), side="right") - 1
-        valid = positions >= 0
-        included = np.zeros(len(group), dtype=bool)
-        included[valid] = (group.start_ns.to_numpy(dtype=np.int64)[valid] + group.dur_ns.to_numpy(dtype=np.int64)[valid]) <= ends[positions[valid]]
-        keep[np.asarray(indices)] = included
-    return filtered.loc[keep]
+    keys = ["transition_nr", "rank"]
+    spans = filtered[keys + ["start_ns"]].copy()
+    end = spans.start_ns.astype(np.int64) + filtered.dur_ns.astype(np.int64)
+    # Process the longest selected window first at each tied start time.
+    spans["limit"] = end.where(filtered.label.isin(selected_phases),
+                               np.iinfo(np.int64).min)
+    spans = spans.sort_values(["start_ns", "limit"], ascending=[True, False])
+    limit = spans.groupby(keys, sort=False).limit.cummax()
+    return filtered.loc[end <= limit.reindex(end.index)]
 
 
 def event_table_frame(events: pd.DataFrame) -> pd.DataFrame:
@@ -129,19 +124,22 @@ def _empty(message: str) -> go.Figure:
 def _interval_depths(events: pd.DataFrame) -> np.ndarray:
     """Infer nesting per rank from visible intervals; equal intervals are ambiguous."""
     depths = np.zeros(len(events), dtype=int)
-    for _, group in events.reset_index(drop=True).groupby(["rank", "transition_nr"], sort=False):
-        intervals = sorted(
-            ((int(row.start_ns), int(row.start_ns) + int(row.dur_ns), index)
-             for index, row in group.iterrows()),
-            key=lambda interval: (interval[0], -interval[1], interval[2]),
-        )
-        stack = []
-        for start, end, index in intervals:
-            while stack and (start >= stack[-1][1] or end > stack[-1][1]):
-                stack.pop()
-            depths[index] = len(stack)
-            if end > start:
-                stack.append((start, end))
+    keys = ["rank", "transition_nr", "start_ns", "dur_ns"]
+    spans = events[keys].reset_index(drop=True).sort_values(
+        keys, ascending=[True, True, True, False],
+    )
+    previous = None
+    stack = []
+    for index, rank, call, start, duration in spans.itertuples(name=None):
+        if previous != (rank, call):
+            stack.clear()
+            previous = (rank, call)
+        end = start + duration
+        while stack and (start >= stack[-1] or end > stack[-1]):
+            stack.pop()
+        depths[index] = len(stack)
+        if end > start:
+            stack.append(end)
     return depths
 
 

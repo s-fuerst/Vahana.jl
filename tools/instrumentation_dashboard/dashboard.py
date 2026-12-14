@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 import re
 import h5py
 import pandas as pd
@@ -11,6 +12,12 @@ from dash.exceptions import PreventUpdate
 from dash.dash_table.Format import Format, Group, Scheme
 
 from analysis import PHASES, PRE_PHASES, POST_PHASES, phases, phase_figure, phase_summary, selected_summary, step_figure, transition_summary, transition_totals
+from explorer import explorer_layout, register_explorer
+from scaling import cached_measure
+from scaling_view import page_options, register_scaling, scaling_layout
+from trace_controls import (
+    catalog_for, parameter_controls, register_selectors, source_controls,
+)
 from fast_reader import load_trace
 from hdf5_reader import _resolve_files
 from event_views import (
@@ -20,7 +27,9 @@ from event_views import (
     filter_events,
 )
 
-CARD = {"background": "white", "padding": "16px", "borderRadius": "8px", "marginBottom": "12px"}
+CARD = {"background": "white", "borderRadius": "12px"}
+PAGES = ("Traces", "Filters", "Plots", "Scaling", "Timelines", "Explorer",
+         "Events", "Agents")
 
 
 def parse_step_range(value: str | None) -> tuple[int, int] | None:
@@ -102,17 +111,28 @@ def _cached_trace(path: str, files: tuple[tuple[str, int, int], ...]) -> pd.Data
     return load_trace(path)
 
 
+# lru_cache alone allows concurrent callbacks to repeat a cold computation.
+_trace_lock = Lock()
+_phase_lock = Lock()
+
+
 def get_trace(path: str) -> pd.DataFrame:
-    return _cached_trace(*_signature(path))
+    signature = _signature(path)
+    with _trace_lock:
+        return _cached_trace(*signature)
 
 
 @lru_cache(maxsize=4)
 def _cached_phases(path: str, files: tuple[tuple[str, int, int], ...]) -> pd.DataFrame:
-    return phases(_cached_trace(path, files))
+    with _trace_lock:
+        events = _cached_trace(path, files)
+    return phases(events)
 
 
 def get_phases(path: str) -> pd.DataFrame:
-    return _cached_phases(*_signature(path))
+    signature = _signature(path)
+    with _phase_lock:
+        return _cached_phases(*signature)
 
 
 def _names(*runs: pd.DataFrame) -> list[str]:
@@ -126,29 +146,30 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
     app.layout = html.Div([
         dcc.Store(id="initial-file", data=initial_file),
         dcc.Store(id="trace-preferences", storage_type="local"),
-        dcc.Store(id="trace-restore-complete", data=False),
         dcc.Store(id="selection-state"),
         dcc.Store(id="phase-selection-state"),
         dcc.Store(id="rank-selection-state"),
         html.Aside([
             html.H2("Vahana"), html.P("Instrumentation"),
-            dcc.RadioItems(id="page", options=[{"label": "Filters", "value": "filters"}, {"label": "Plots", "value": "plots"}, {"label": "Timelines", "value": "timelines"}, {"label": "Events", "value": "events"}, {"label": "Agents", "value": "agents"}], value="plots", labelStyle={"display": "block", "padding": "10px 0"}),
-        ], style={"width": "160px", "flexShrink": 0, "padding": "16px", "background": "#eaf1ef"}),
-        html.Main([
+            html.Nav(dcc.RadioItems(
+                id="page", value="traces",
+                options=page_options(PAGES, False),
+            ), **{"aria-label": "Dashboard pages"}),
+        ]),
+        dcc.Loading(
+            delay_show=120,
+            delay_hide=160,
+            parent_className="workspace",
+            overlay_style={"visibility": "visible"},
+            custom_spinner=html.Div(
+                html.Div("Loading and processing traces…", role="status"),
+                className="busy",
+            ),
+            children=html.Main([
             html.H1("Instrumentation insights"),
-            html.Section([
-                html.Label("HDF5 directory"),
-                dcc.Input(id="directory", value=initial_directory, type="text", debounce=True,
-                          persistence=True, persistence_type="local", style={"width": "75%"}),
-                html.Button("Scan", id="scan", n_clicks=0),
-                dcc.Dropdown(id="directories", placeholder="Browse directories", clearable=True),
-                html.Div(id="scan-status"),
-                html.Div([
-                    html.Div([html.Label("Trace 1"), dcc.Dropdown(id="trace-1", clearable=False, persistence=True, persistence_type="local")], style={"flex": "1", "minWidth": "230px"}),
-                    html.Div([html.Label("Trace 2"), dcc.Dropdown(id="trace-2", clearable=False, persistence=True, persistence_type="local")], style={"flex": "1", "minWidth": "230px"}),
-                    html.Div([html.Label("Active trace for single-run views"), dcc.RadioItems(id="active-trace", options=[{"label": "Trace 1", "value": 1}, {"label": "Trace 2", "value": 2}], value=1, inline=True, persistence=True, persistence_type="local")], style={"minWidth": "240px"}),
-                ], style={"display": "flex", "gap": "16px", "flexWrap": "wrap"}),
-            ], style=CARD),
+            source_controls(initial_directory),
+            parameter_controls(),
+            html.Div(id="trace-summary"),
             html.Div(id="load-error", style={"color": "#a21d1d"}),
             html.Section(id="filters-page", children=[
                 html.H2("Step selection"),
@@ -178,7 +199,7 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 html.Div(id="rank-total"),
             ], style={**CARD, "display": "none"}),
             html.Section(id="plots-page", children=[
-                html.H2("Duration over steps — run comparison"),
+                html.H2("Duration over steps"),
                 html.P("When all phases are selected, this compares apply_total. Otherwise, it compares the sum of the selected phases. For each apply call, the maximum rank duration is counted once; selected calls are summed per step. Barriers are not included in selected-phase sums. This is not necessarily the step's wall-clock duration."),
                 html.Label("Apply duration display"),
                 dcc.RadioItems(id="duration-mode", options=[{"label": "Per step", "value": "step"}, {"label": "Cumulative", "value": "cumulative"}], value="step", inline=True),
@@ -187,12 +208,26 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 html.P("Selected individual phase durations are summed. Synchronizing phases may include waiting. Hatched areas indicate GC; missing GC data is not shown as measured zero."),
                 dcc.Graph(id="phase-plot"),
             ], style=CARD),
+            scaling_layout(),
             html.Section(id="timelines-page", children=[
                 html.H2("Event timelines"),
-                html.P("Both traces use the global filters, which are configured from the active trace. Each timeline shows all selected steps and transitions. Narrower bars indicate nesting inferred from the visible intervals on each rank; identical intervals can be ambiguous. Zoom in to see short events. Time starts at each rank's first selected apply; ranks are not globally synchronized. The gray apply_total interval is context, including when only some phases are selected. Hatched portions show the amount of GC time, not when it occurred; nested events include their children's GC time. Missing GC data is shown in the tooltip. Gaps are not necessarily idle time."),
+                html.P(
+                    "Timelines use the global filters of the active trace. "
+                    "Narrower bars indicate nesting inferred from visible "
+                    "intervals; identical intervals can be ambiguous. Zoom in "
+                    "to see short events. Time starts at each rank's first "
+                    "selected apply; clocks are not globally synchronized. "
+                    "Gray bars show apply_total for context. Hatching shows "
+                    "the amount of GC time, not when it occurred. Nested "
+                    "events include their children's GC time. Missing GC data "
+                    "is shown in the tooltip. Gaps need not mean idle time."
+                ),
                 html.H3("Trace 1"), dcc.Graph(id="timeline-event-plot"),
-                html.H3("Trace 2"), dcc.Graph(id="timeline-event-plot-2"),
+                html.Div([
+                    html.H3("Trace 2"), dcc.Graph(id="timeline-event-plot-2"),
+                ], id="timeline-second"),
             ], style={**CARD, "display": "none"}),
+            explorer_layout(),
             html.Section(id="events-page", children=[
                 html.H2("Events"),
                 html.P("Events for the active trace, filtered by step, transition, phase and rank. With all transitions and phases selected, all events are shown, including initialization. With selected transitions, events are restricted to those apply calls; with selected phases, only their intervals and nested apply events are shown. Start times are relative to the minimum start of all filtered events, before pagination. MPI clocks are rank-local and are not synchronized; relative start times do not establish cross-rank order. Nanosecond fields are displayed as text to preserve integer precision."),
@@ -205,8 +240,9 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 html.Label("Agent type"), dcc.Dropdown(id="agent-type", clearable=False),
                 dcc.Graph(id="agent-plot"),
             ], style={**CARD, "display": "none"}),
-        ], style={"flex": 1, "minWidth": 0, "padding": "20px"}),
-    ], style={"display": "flex", "fontFamily": "system-ui, sans-serif", "background": "#f4f7f5", "minHeight": "100vh"})
+            ]),
+        ),
+    ], className="dashboard")
 
     @app.callback(Output("step-range-error", "children"), Input("step-range", "value"))
     def validate_step_range(value):
@@ -220,16 +256,19 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
     def browse(path):
         return path if path else no_update
 
-    @app.callback(Output("trace-preferences", "data"), Input("directory", "value"),
-                  Input("trace-1", "value"), Input("trace-2", "value"),
-                  Input("trace-restore-complete", "data"), prevent_initial_call=True)
-    def remember_traces(directory, first, second, restored):
-        if not restored or not directory or not first or not second:
-            raise PreventUpdate
-        return {"directory": str(Path(directory).expanduser().resolve()), "trace1": first, "trace2": second}
+    register_selectors(app)
+    register_scaling(app, PAGES,
+                     cached_measure(_signature, get_trace, get_phases),
+                     parse_step_range)
 
-    @app.callback(Output("directories", "options"), Output("trace-1", "options"), Output("trace-2", "options"), Output("trace-1", "value"), Output("trace-2", "value"), Output("scan-status", "children"), Output("trace-restore-complete", "data"), Input("directory", "value"), Input("scan", "n_clicks"), State("trace-1", "value"), State("trace-2", "value"), State("initial-file", "data"), State("trace-preferences", "data"), State("trace-restore-complete", "data"))
-    def scan(directory, clicks, first, second, initial, preferences, restored):
+    @app.callback(
+        Output("directories", "options"), Output("catalog", "data"),
+        Output("experiment", "options"), Output("experiment", "value"),
+        Output("scan-status", "children"), Input("directory", "value"),
+        Input("scan", "n_clicks"), State("initial-file", "data"),
+        State("trace-preferences", "data"),
+    )
+    def scan(directory, clicks, initial, preferences):
         try:
             folders, files, resolved = scan_directory(directory or "")
             if initial and str(Path(initial).parent) == resolved and not any(f["value"] == initial for f in files):
@@ -239,24 +278,38 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                     pass
                 else:
                     files.append({"label": f"{Path(initial).name} (all rank files)", "value": initial})
-            paths = [f["value"] for f in files]
-            if not paths:
-                return folders, files, files, no_update, no_update, f"No instrumentation files in {resolved}", no_update
-            preferences = preferences if isinstance(preferences, dict) and preferences.get("directory") == resolved else {}
-            saved_first, saved_second = preferences.get("trace1"), preferences.get("trace2")
-            if not restored:
-                first = saved_first if saved_first in paths else first
-                second = saved_second if saved_second in paths else second
-            first = first if first in paths else initial if initial in paths else paths[0]
-            second = second if second in paths else first
-            return folders, files, files, first, second, f"{len(files)} instrumentation file(s) in {resolved}", True
+            prefs = preferences or {}
+            if (not isinstance(prefs, dict)
+                    or prefs.get("directory") != resolved):
+                prefs = {}
+            paths = {f["value"] for f in files}
+            first = prefs.get("trace1")
+            catalog = catalog_for(
+                files, resolved, first if first in paths else initial,
+                prefs.get("trace2"), prefs.get("experiment"),
+                prefs.get("variable"),
+            )
+            groups = catalog["groups"]
+            options = [{"label": name, "value": name}
+                       for name in sorted(groups)]
+            options.append({"label": "All files · manual", "value": ""})
+            unit = "experiment" if len(groups) == 1 else "experiments"
+            traces = "trace" if len(files) == 1 else "traces"
+            status = (f"{len(files)} {traces} · {len(groups)} {unit}"
+                      if files else f"No instrumentation files in {resolved}")
+            return folders, catalog, options, catalog["experiment"], status
         except (ValueError, OSError) as exc:
-            return no_update, no_update, no_update, no_update, no_update, str(exc), no_update
+            return no_update, no_update, no_update, no_update, str(exc)
 
-    @app.callback(Output("filters-page", "style"), Output("plots-page", "style"), Output("timelines-page", "style"), Output("events-page", "style"), Output("agents-page", "style"), Input("page", "value"))
+    @app.callback(
+        [Output(f"{name.lower()}-page", "style") for name in PAGES],
+        Input("page", "value"),
+    )
     def page(value):
-        return tuple({**CARD, "display": "block" if value == name else "none"}
-                     for name in ("filters", "plots", "timelines", "events", "agents"))
+        return tuple(
+            {**CARD, "display": "block" if value == name.lower() else "none"}
+            for name in PAGES
+        )
 
     @app.callback(Output("phase-table", "data"), Output("phase-table", "columns"),
                   Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"), Input("step-range", "value"))
@@ -286,7 +339,7 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
         clicks = [all_clicks or 0, none_clicks or 0, pre_clicks or 0, post_clicks or 0]
         previous = state.get("clicks") if state else None
         if previous is None:
-            chosen = {"transition"}
+            chosen = set(PHASES)
         elif clicks[0] != previous[0]:
             chosen = set(PHASES)
         elif clicks[1] != previous[1]:
@@ -311,8 +364,13 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
 
     @app.callback(Output("phase-total", "children"), Output("transition-total", "children"),
                   Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"),
-                  Input("phase-table", "selected_row_ids"), Input("transition-table", "selected_row_ids"), Input("step-range", "value"))
-    def totals(path1, path2, active, selected_phases, selected_names, step_range):
+                  Input("phase-table", "selected_row_ids"),
+                  Input("transition-table", "selected_row_ids"),
+                  Input("step-range", "value"), Input("page", "value"))
+    def totals(path1, path2, active, selected_phases, selected_names,
+               step_range, page="filters"):
+        if page != "filters":
+            raise PreventUpdate
         path = path1 if active == 1 else path2
         phase_cols = ["Phase", "Mean phase (ms)", "Max phase (ms)", "GC share (%)"]
         transition_cols = ["Transition", "Mean phase (ms)", "Max phase (ms)", "GC share (%)", "Apply sent (MiB)", "Apply received (MiB)", "Mean apply barrier (ms)"]
@@ -331,14 +389,18 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
 
     @app.callback(Output("transition-table", "data"), Output("transition-table", "columns"), Output("agent-transition", "options"), Output("agent-transition", "value"), Output("agent-type", "options"), Output("agent-type", "value"), Output("load-error", "children"), Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"), Input("phase-table", "selected_row_ids"), Input("step-range", "value"), State("agent-transition", "value"), State("agent-type", "value"))
     def load_controls(path1, path2, active, phase, step_range, current_transition=None, current_type=None):
-        if not path1 or not path2:
-            return [], [], [], None, [], None, "Select two instrumentation traces."
+        if not path1:
+            return [], [], [], None, [], None, ""
         try:
-            first, second = get_trace(path1), get_trace(path2)
-            path = path1 if active == 1 else path2
-            events = first if active == 1 else second
-            filtered_events, filtered_phases = scope_steps(events, get_phases(path), step_range)
-            data = transition_summary(filtered_events, _names(first, second), phase or [], filtered_phases)
+            runs = [get_trace(p) for p in (path1, path2) if p]
+            path = path2 if active == 2 and path2 else path1
+            events = runs[-1] if active == 2 else runs[0]
+            filtered_events, filtered_phases = scope_steps(
+                events, get_phases(path), step_range,
+            )
+            data = transition_summary(
+                filtered_events, _names(*runs), phase or [], filtered_phases,
+            )
             data["id"] = data.Transition
             transitions = events[events.label == "transition"]
             nrs = sorted(int(x) for x in transitions.transition_nr.unique())
@@ -359,7 +421,7 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
         State("trace-2", "value"), State("selection-state", "data"),
     )
     def select_all(clicks, remove_clicks, data, selected_ids, path1, path2, state):
-        if not data or not path1 or not path2:
+        if not data or not path1:
             return [], [], None
         previous = state or {}
         paths = [path1, path2]
@@ -395,7 +457,10 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             ).rename(columns={"rank": "Rank"})
             data = ranks.merge(summary, on="Rank", how="left")
             data["_mean"] = data["_duration"] / data["_calls"].replace(0, float("nan"))
-            data["Mean phase (ms)"] = data["_mean"].round(2)
+            # Use the same scalar rounding as the selected-ranks total.
+            data["Mean phase (ms)"] = data["_mean"].map(
+                lambda value: round(float(value), 2)
+            )
             data["GC share (%)"] = (100 * data["_gc"] / data["_duration"].replace(0, float("nan"))).round(2)
             data["id"] = data.Rank
             data = data.astype(object).where(pd.notna(data), None)
@@ -438,20 +503,33 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
         return total_table("Selected ranks (mean)", {"Mean phase (ms)": round(mean, 2), "GC share (%)": share},
                            ["Rank", "Mean phase (ms)", "GC share (%)"])
 
-    @app.callback(Output("step-plot", "figure"), Output("phase-plot", "figure"), Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"), Input("phase-table", "selected_row_ids"), Input("step-range", "value"), Input("duration-mode", "value"), Input("transition-table", "selected_row_ids"), Input("rank-table", "selected_row_ids"))
-    def plots(path1, path2, active, phase, step_range, mode, selected, ranks):
+    @app.callback(
+        Output("step-plot", "figure"), Output("phase-plot", "figure"),
+        Input("trace-1", "value"), Input("trace-2", "value"),
+        Input("active-trace", "value"),
+        Input("phase-table", "selected_row_ids"),
+        Input("step-range", "value"), Input("duration-mode", "value"),
+        Input("transition-table", "selected_row_ids"),
+        Input("rank-table", "selected_row_ids"), Input("page", "value"),
+    )
+    def plots(path1, path2, active, phase, step_range, mode, selected, ranks,
+              page="plots"):
+        if page != "plots":
+            raise PreventUpdate
         import plotly.graph_objects as go
-        if not path1 or not path2:
+        if not path1:
             return go.Figure(), go.Figure()
         try:
-            first, second = get_trace(path1), get_trace(path2)
-            path = path1 if active == 1 else path2
-            events = first if active == 1 else second
+            paths = [p for p in (path1, path2) if p]
+            runs = [(f"Trace {i}: {Path(p).name}", get_trace(p))
+                    for i, p in enumerate(paths, 1)]
+            path = path2 if active == 2 and path2 else path1
+            events = runs[-1 if active == 2 else 0][1]
             selected_phases = phase or []
             all_phases = set(selected_phases) == set(PHASES)
-            run_phases = None if all_phases else [get_phases(path1), get_phases(path2)]
+            run_phases = None if all_phases else [get_phases(p) for p in paths]
             overview = step_figure(
-                [(f"Trace 1: {Path(path1).name}", first), (f"Trace 2: {Path(path2).name}", second)],
+                runs,
                 selected or [], mode == "cumulative",
                 selected_phases=None if all_phases else selected_phases, phase_data=run_phases,
             )
@@ -480,8 +558,12 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
     @app.callback(Output("timeline-event-plot", "figure"), Output("timeline-event-plot-2", "figure"),
                   Input("trace-1", "value"), Input("trace-2", "value"),
                   Input("transition-table", "selected_row_ids"), Input("phase-table", "selected_row_ids"),
-                  Input("rank-table", "selected_row_ids"), Input("step-range", "value"))
-    def timelines(path1, path2, names, selected_phases, ranks, step_range):
+                  Input("rank-table", "selected_row_ids"),
+                  Input("step-range", "value"), Input("page", "value"))
+    def timelines(path1, path2, names, selected_phases, ranks, step_range,
+                  page="timelines"):
+        if page != "timelines":
+            raise PreventUpdate
         import plotly.graph_objects as go
         def render(path):
             if not path:
@@ -491,7 +573,8 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 return event_timeline(filtered, apply_events, Path(path).name)
             except Exception as exc:
                 return go.Figure().add_annotation(text=f"Unable to render timeline: {exc}", showarrow=False)
-        first, second = render(path1), render(path2)
+        first = render(path1)
+        second = first if path1 == path2 else render(path2)
         align_event_timelines(first, second)
         return first, second
 
@@ -506,8 +589,13 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                   Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"),
                   Input("transition-table", "selected_row_ids"), Input("phase-table", "selected_row_ids"),
                   Input("rank-table", "selected_row_ids"), Input("step-range", "value"),
-                  Input("events-table", "page_current"), Input("events-table", "page_size"), Input("events-table", "sort_by"))
-    def events_page(path1, path2, active, names, selected_phases, ranks, step_range, page, size, sort_by):
+                  Input("events-table", "page_current"),
+                  Input("events-table", "page_size"),
+                  Input("events-table", "sort_by"), Input("page", "value"))
+    def events_page(path1, path2, active, names, selected_phases, ranks,
+                    step_range, page, size, sort_by, view="events"):
+        if view != "events":
+            raise PreventUpdate
         try:
             events, _ = filtered_view(path1, path2, active, names, selected_phases, ranks, step_range)
             data = event_table_frame(events)
@@ -541,8 +629,17 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
         except Exception as exc:
             return [], [], 0, f"Unable to load events: {exc}"
 
-    @app.callback(Output("agent-plot", "figure"), Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"), Input("agent-transition", "value"), Input("agent-type", "value"), Input("rank-table", "selected_row_ids"))
-    def agent_plot(path1, path2, active, transition, agent_type, ranks):
+    @app.callback(
+        Output("agent-plot", "figure"),
+        Input("trace-1", "value"), Input("trace-2", "value"),
+        Input("active-trace", "value"), Input("agent-transition", "value"),
+        Input("agent-type", "value"), Input("rank-table", "selected_row_ids"),
+        Input("page", "value"),
+    )
+    def agent_plot(path1, path2, active, transition, agent_type, ranks,
+                   page="agents"):
+        if page != "agents":
+            raise PreventUpdate
         import plotly.graph_objects as go
         path = path1 if active == 1 else path2
         if not path:
@@ -555,4 +652,6 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             return fig
         except Exception as exc:
             return go.Figure().add_annotation(text=f"Unable to render agent distribution: {exc}", showarrow=False)
+    register_explorer(app, get_trace, get_phases, parse_step_range,
+                      filtered_view)
     return app

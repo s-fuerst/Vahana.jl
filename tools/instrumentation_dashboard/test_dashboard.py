@@ -11,7 +11,10 @@ import h5py
 import numpy as np
 import pandas as pd
 
-from analysis import PHASES, PRE_PHASES, POST_PHASES, phases, step_figure, phase_figure, selected_summary, transition_summary, transition_totals
+from analysis import (
+    PHASES, PRE_PHASES, POST_PHASES, phases, step_figure, phase_figure,
+    phase_summary, selected_summary, transition_summary, transition_totals,
+)
 from dashboard import create_dashboard, get_trace, parse_step_range, scan_directory, scope_steps
 from event_views import (
     align_event_timelines,
@@ -22,6 +25,7 @@ from event_views import (
 from fast_reader import load_trace
 from hdf5_reader import load_instrumentation_hdf5
 from dash import no_update
+from dash.exceptions import PreventUpdate
 from test_fixtures import records, trace
 
 SAMPLE = trace("InstrumentationExample")
@@ -152,6 +156,22 @@ class DashboardTests(unittest.TestCase):
         summary = transition_summary(self.events, names, "transition", data)
         self.assertEqual(summary.Transition.tolist(), names)
         self.assertTrue((summary.Calls > 0).all())
+
+    def test_phase_table_matches_individual_summaries(self):
+        data = phases(self.events)
+        names = self.events.loc[self.events.label == "apply_total", "caller"]
+        table = phase_summary(self.events, data).set_index("Phase")
+        self.assertEqual(list(table.index), PHASES)
+        for phase, row in table.iterrows():
+            expected = selected_summary(
+                self.events, names.unique().tolist(), [phase], data,
+            )
+            for key, value in row.items():
+                with self.subTest(phase=phase, metric=key):
+                    if pd.isna(expected[key]):
+                        self.assertTrue(pd.isna(value))
+                    else:
+                        self.assertEqual(value, expected[key])
 
     def test_selected_summary_recomputes_metrics(self):
         phase_data = phases(self.events)
@@ -468,6 +488,10 @@ class DashboardTests(unittest.TestCase):
             ];
             assert.equal(hit(traces,x,y,25,0).name, "inner");
             assert.equal(hit(traces,x,y,25,0).color, "#abcdef");
+            const axis = {...y, _categories: ["Rank 0"], p2l: p => p / 100};
+            assert.equal(hit(traces,x,axis,25,0).name, "inner");
+            axis._categories = ["Rank 1"];
+            assert.equal(hit(traces,x,axis,25,0), null);
             traces.push({type:"bar", name:"overlay", meta:"gc_overlay", y:["Rank 0"], x:[20], base:[20], width:.4, customdata:[[20,20,99,0,0]]});
             assert.equal(hit(traces,x,y,25,0).name, "inner");
             assert.deepEqual(hit(traces,x,y,25,0).path, ["apply", "outer", "inner"]);
@@ -499,33 +523,46 @@ class DashboardTests(unittest.TestCase):
                 for value in node:
                     yield from components(value)
         props = {n["props"]["id"]: n["props"] for n in components(layout) if isinstance(n.get("props"), dict) and "id" in n["props"]}
-        for component in ("directory", "trace-1", "trace-2", "active-trace"):
+        self.assertEqual(props["trace-preferences"]["storage_type"], "local")
+        for component in ("directory", "active-trace"):
             self.assertTrue(props[component]["persistence"])
             self.assertEqual(props[component]["persistence_type"], "local")
         for text in ["Filters", "Plots", "Timelines", "Events", "Agents", "Trace 1", "Trace 2", "Select all", "Duration over steps"]:
             self.assertIn(text, body)
         self.assertGreaterEqual(len(app.callback_map), 6)
-        callbacks = {key: value["callback"].__wrapped__ for key, value in app.callback_map.items()}
+        callbacks = {key: value["callback"].__wrapped__
+                     for key, value in app.callback_map.items()}
+        for trace in ("trace-1", "trace-2"):
+            self.assertGreaterEqual(props[trace]["maxHeight"], 480)
+        for name, count in [("plots", 8), ("timelines", 6), ("agent_plot", 6),
+                            ("events_page", 10), ("totals", 6)]:
+            callback = next(f for f in callbacks.values() if f.__name__ == name)
+            with self.subTest(hidden=name), self.assertRaises(PreventUpdate):
+                callback(*([None] * count), "hidden")
         totals = next(v for k, v in callbacks.items() if "transition-total.children" in k)
         names_for_total = sorted(self.events.loc[self.events.label == "transition", "caller"].unique())
         _, transition_total = totals(str(SAMPLE), str(SAMPLE), 1, ["transition"], names_for_total, "all")
         self.assertNotIn("Calls", str(transition_total.to_plotly_json()))
         page = next(v for k, v in callbacks.items() if "filters-page.style" in k)
-        self.assertEqual([style["display"] for style in page("filters")], ["block", "none", "none", "none", "none"])
-        self.assertEqual([style["display"] for style in page("plots")], ["none", "block", "none", "none", "none"])
-        self.assertEqual([style["display"] for style in page("timelines")], ["none", "none", "block", "none", "none"])
-        self.assertEqual([style["display"] for style in page("events")], ["none", "none", "none", "block", "none"])
-        self.assertEqual([style["display"] for style in page("agents")], ["none", "none", "none", "none", "block"])
+        pages = ["traces", "filters", "plots", "scaling", "timelines",
+                 "explorer", "events", "agents"]
+        for name in pages:
+            self.assertEqual(
+                [style["display"] for style in page(name)],
+                ["block" if name == item else "none" for item in pages],
+            )
         scan = next(v for k, v in callbacks.items() if "directories.options" in k)
-        result = scan(str(SAMPLE.parent), 0, str(SAMPLE), str(SAMPLE), None, None, False)
-        self.assertEqual(result[3:5], (str(SAMPLE), str(SAMPLE)))
-        saved = {"directory": str(SAMPLE.parent), "trace1": str(SAMPLE), "trace2": str(SAMPLE)}
-        result = scan(str(SAMPLE.parent), 0, None, None, None, saved, False)
-        self.assertEqual(result[3:5], (str(SAMPLE), str(SAMPLE)))
+        catalog = scan(str(SAMPLE.parent), 0, str(SAMPLE), None)[1]
+        self.assertEqual(catalog["first"], str(SAMPLE))
+        self.assertFalse(catalog["second"])
+        saved = {"directory": str(SAMPLE.parent), "trace1": str(SAMPLE),
+                 "trace2": str(SAMPLE)}
+        catalog = scan(str(SAMPLE.parent), 0, None, saved)[1]
+        self.assertEqual(catalog["second"], str(SAMPLE))
         with tempfile.TemporaryDirectory() as temporary:
-            result = scan(temporary, 0, str(SAMPLE), str(SAMPLE), None, None, False)
-            self.assertIs(result[3], no_update)
-            self.assertIs(result[4], no_update)
+            catalog = scan(temporary, 0, None, None)[1]
+            self.assertIsNone(catalog["first"])
+            self.assertFalse(catalog["second"])
             first_path = Path(temporary).resolve() / "first.h5"
             second_path = Path(temporary).resolve() / "second.h5"
             data, attrs = records(SAMPLE)
@@ -536,20 +573,28 @@ class DashboardTests(unittest.TestCase):
                         group.attrs[key] = value
                     group.create_dataset("events", data=data)
             temporary = str(Path(temporary).resolve())
-            preferences = {"directory": temporary, "trace1": str(second_path), "trace2": str(first_path)}
-            result = scan(temporary, 0, str(first_path), str(first_path), str(first_path), preferences, False)
-            self.assertEqual(result[3:5], (str(second_path), str(first_path)))
-            result = scan(temporary, 1, str(first_path), str(second_path), str(first_path), preferences, True)
-            self.assertEqual(result[3:5], (str(first_path), str(second_path)))
+            preferences = {"directory": temporary, "trace1": str(second_path),
+                           "trace2": str(first_path), "experiment": "",
+                           "variable": None}
+            catalog = scan(temporary, 0, str(first_path), preferences)[1]
+            self.assertEqual(catalog["first"], str(second_path))
+            self.assertEqual(catalog["second"], str(first_path))
             remember = callbacks["trace-preferences.data"]
-            self.assertEqual(remember(temporary, str(second_path), str(first_path), True), preferences)
+            saved = remember(str(second_path), str(first_path), catalog, "",
+                             None)
+            self.assertEqual(saved, preferences)
+            saved = remember(str(first_path), "", catalog, "", None)
+            catalog = scan(temporary, 1, None, saved)[1]
+            self.assertFalse(catalog["second"])
         phase_rows = next(v for k, v in callbacks.items() if "phase-table.data" in k)
         phase_data, phase_columns = phase_rows(str(SAMPLE), str(SAMPLE), 1, "all")
         self.assertEqual([r["Phase"] for r in phase_data], PHASES)
         self.assertNotIn("pre_transition", [r["Phase"] for r in phase_data])
         phase_select = next(v for k, v in callbacks.items() if "phase-table.selected_rows" in k)
         indices, selected, state = phase_select(0, 0, 0, 0, phase_data, [], None)
-        self.assertEqual(selected, ["transition"])
+        self.assertEqual(selected, PHASES)
+        _, kept, _ = phase_select(0, 0, 0, 0, phase_data, ["transition"], state)
+        self.assertEqual(kept, ["transition"])
         indices, selected, state = phase_select(0, 0, 1, 0, phase_data, selected, state)
         self.assertEqual(selected, PRE_PHASES)
         indices, selected, state = phase_select(0, 0, 1, 1, phase_data, selected, state)
@@ -626,7 +671,13 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(event_fig.data)
         self.assertTrue(second_fig.data)
         self.assertIn(SAMPLE.name, second_fig.layout.title.text)
-        first_only, missing = timelines(str(SAMPLE), None, names, PHASES, [0, 1, 2], "all")
+        single, ranks_plot = plot(str(SAMPLE), "", 1, ["transition"], "all",
+                                  "step", names, [0, 1, 2])
+        self.assertEqual(len(single.data), 1)
+        self.assertTrue(ranks_plot.data)
+        self.assertTrue(controls(str(SAMPLE), "", 1, PHASES, "all")[0])
+        first_only, missing = timelines(str(SAMPLE), None, names, PHASES,
+                                        [0, 1, 2], "all")
         self.assertTrue(first_only.data)
         self.assertIn("Select a trace", missing.layout.annotations[0].text)
         with tempfile.TemporaryDirectory() as temporary:

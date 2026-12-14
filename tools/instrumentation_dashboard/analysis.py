@@ -1,5 +1,8 @@
 """Aggregation and figure helpers shared by dashboard pages."""
 from __future__ import annotations
+from itertools import groupby
+from operator import attrgetter
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -60,27 +63,41 @@ def phases(events: pd.DataFrame) -> pd.DataFrame:
     if app.empty:
         return pd.DataFrame(columns=columns)
     app["gc_ms"] = app.gc_pause_ns / 1e6
-    individual = app.groupby(["transition_nr", "rank", "label"], sort=False, as_index=False).agg(duration_ms=("duration_ms", "sum"), gc_ms=("gc_ms", lambda s: s.sum(min_count=1))).rename(columns={"label": "phase"})
+    keys = ["transition_nr", "rank"]
+    times = ["duration_ms", "gc_ms"]
+    individual = (
+        app.groupby(keys + ["label"], sort=False, as_index=False)[times]
+        .sum(min_count=1)
+        .rename(columns={"label": "phase"})
+    )
+    # Sort once, keeping the original order of rank/call groups.
+    app["batch"] = app.groupby(keys, sort=False).ngroup()
+    app = app.sort_values(
+        ["batch", "start_ns", "dur_ns"], ascending=[True, True, False]
+    )
     extra = []
-    for (nr, rank), group in app.groupby(["transition_nr", "rank"], sort=False):
-        group = group.sort_values(["start_ns", "dur_ns"], ascending=[True, False])
-        cell_build = group.label.isin(CELL_PHASES).any()
-        uses_mpi = group.kind.isin(COLLECTIVES) | group.label.isin(
-            CELL_MPI_PHASES | RANDOM_MPI_PHASES
-        ) | (group.label.eq("cell_layout_select") & group.send_bytes.gt(0))
-        if cell_build:
-            uses_mpi |= group.label.eq("finish_spatial")
-        if group.label.eq("random_shared_alloc").any():
-            uses_mpi |= group.label.eq("finish_random")
-        mpi = group.loc[uses_mpi]
-        mpi_labels = set(mpi.label)
-        starts = mpi.start_ns.to_numpy()
-        ends = (mpi.start_ns + mpi.dur_ns).to_numpy()
+    groups = groupby(app.itertuples(index=False), attrgetter(*keys))
+    for (nr, rank), items in groups:
+        group = list(items)
+        labels = {r.label for r in group}
+        sync_labels = CELL_MPI_PHASES | RANDOM_MPI_PHASES
+        if labels.intersection(CELL_PHASES):
+            sync_labels = sync_labels | {"finish_spatial"}
+        if "random_shared_alloc" in labels:
+            sync_labels = sync_labels | {"finish_random"}
+        mpi = [
+            r for r in group
+            if r.kind in COLLECTIVES or r.label in sync_labels
+            or (r.label == "cell_layout_select" and r.send_bytes > 0)
+        ]
+        mpi_labels = {r.label for r in mpi}
+        starts = np.array([r.start_ns for r in mpi])
+        ends = np.array([r.start_ns + r.dur_ns for r in mpi])
         earliest_end = np.minimum.accumulate(ends[::-1])[::-1]
         max_end = -1
         top_pos = -1
         rows = []
-        for row in group.itertuples(index=False):
+        for row in group:
             end = int(row.start_ns) + int(row.dur_ns)
             nested = end <= max_end
             if not nested:
@@ -171,13 +188,19 @@ def transition_totals(events: pd.DataFrame, names: list[str], selected_phases: l
 
 
 def phase_summary(events: pd.DataFrame, phase_data: pd.DataFrame) -> pd.DataFrame:
-    names = events.loc[events.label == "apply_total", "caller"].drop_duplicates().tolist()
-    rows = []
-    for phase in PHASES:
-        summary = selected_summary(events, names, [phase], phase_data) or {}
-        rows.append({"Phase": phase, **{key: summary.get(key) for key in
-                     ("Calls", "Mean phase (ms)", "Max phase (ms)", "GC share (%)")}})
-    return pd.DataFrame(rows)
+    """Aggregate each phase independently without computing traffic metrics."""
+    ids = events.loc[events.label.eq("apply_total"), "transition_nr"]
+    data = phase_data[phase_data.transition_nr.isin(ids)]
+    keys = ["phase", "transition_nr", "rank"]
+    times = ["duration_ms", "gc_ms"]
+    ranked = data.groupby(keys)[times].sum(min_count=1)
+    calls = ranked.duration_ms.groupby(level=[0, 1]).max()
+    result = calls.groupby(level=0).agg(["count", "mean", "max"])
+    result.columns = ["Calls", "Mean phase (ms)", "Max phase (ms)"]
+    totals = ranked.groupby(level=0).sum(min_count=1)
+    duration = totals.duration_ms.replace(0, np.nan)
+    result["GC share (%)"] = 100 * totals.gc_ms / duration
+    return result.reindex(PHASES).rename_axis("Phase").reset_index().round(2)
 
 
 def step_figure(runs: list[tuple[str, pd.DataFrame]], names: list[str], cumulative: bool,
