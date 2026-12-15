@@ -1,0 +1,8 @@
+.run-comparison {
+    background: white;
+    border-radius: 12px;
+    padding: 18px;
+    min-width: 0;
+}
+#run-scope { margin-bottom: 16px; }
+#run-scope label { margin-right: 1.2em; }

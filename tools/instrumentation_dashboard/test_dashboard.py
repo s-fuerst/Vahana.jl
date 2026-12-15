@@ -389,14 +389,37 @@ class DashboardTests(unittest.TestCase):
         self.assertGreater(traces["inner"].width, traces["leaf"].width)
         self.assertEqual(traces["inner"].width, traces["sibling"].width)
         self.assertEqual(traces["leaf"].type, "bar")
-        self.assertEqual(traces["leaf"].hovertext[0], "<br>GC: unavailable<br>Sent: 2,048 bytes (16 items)")
-        self.assertEqual(traces["outer"].hovertext[0], "<br>GC: unavailable")
+        missing = ("<br>GC: unavailable<br>Compilation: unavailable"
+                   "<br>Recompilation: unavailable")
+        self.assertEqual(traces["leaf"].hovertext[0],
+                         missing + "<br>Sent: 2,048 bytes (16 items)")
+        self.assertEqual(traces["outer"].hovertext[0], missing)
         self.assertIn("%{hovertext}", traces["leaf"].hovertemplate)
         self.assertEqual(list(traces["inner"].y), ["Rank 0", "Rank 1"])
         self.assertLess(list(traces).index("outer"), list(traces).index("inner"))
         legend = sorted(fig.data, key=lambda trace: trace.legendrank)
         self.assertEqual([trace.name for trace in legend],
                          ["apply_total (context)", "outer", "inner", "leaf", "sibling"])
+
+    def test_compiler_overlays_and_event_table(self):
+        apply = pd.DataFrame([dict(
+            label="apply_total", rank=0, step=1, transition_nr=1,
+            start_ns=0, dur_ns=5_000_000, duration_ms=5, caller="move",
+            context="apply", compile_ns=6_000_000, recompile_ns=500_000,
+        )])
+        events = apply.assign(label="work", compile_ns=2_000_000,
+                              recompile_ns=0)
+        table = event_table_frame(events)
+        self.assertEqual(table.compile_ms.iloc[0], 2)
+        self.assertEqual(table.recompile_ms.iloc[0], 0)
+        self.assertNotIn("compile_ns", table)
+        fig = event_timeline(events, apply, overlay="compile")
+        bars = [t for t in fig.data if t.meta == "compile_overlay"]
+        self.assertEqual([t.x[0] for t in bars], [5, 2])
+        self.assertEqual(list(fig.data[0].customdata[0][9:]), [6, 0.5])
+        fig = event_timeline(events, apply, overlay="recompile")
+        bars = [t for t in fig.data if t.meta == "recompile_overlay"]
+        self.assertEqual([t.x[0] for t in bars], [0.5])
 
     def test_timeline_gc_overlay(self):
         def row(label, start, duration, gc):
@@ -532,8 +555,8 @@ class DashboardTests(unittest.TestCase):
         self.assertGreaterEqual(len(app.callback_map), 6)
         callbacks = {key: value["callback"].__wrapped__
                      for key, value in app.callback_map.items()}
-        for trace in ("trace-1", "trace-2"):
-            self.assertGreaterEqual(props[trace]["maxHeight"], 480)
+        for trace_picker in ("trace-1", "trace-2"):
+            self.assertGreaterEqual(props[trace_picker]["maxHeight"], 480)
         for name, count in [("plots", 8), ("timelines", 6), ("agent_plot", 6),
                             ("events_page", 10), ("totals", 6)]:
             callback = next(f for f in callbacks.values() if f.__name__ == name)
@@ -544,13 +567,19 @@ class DashboardTests(unittest.TestCase):
         _, transition_total = totals(str(SAMPLE), str(SAMPLE), 1, ["transition"], names_for_total, "all")
         self.assertNotIn("Calls", str(transition_total.to_plotly_json()))
         page = next(v for k, v in callbacks.items() if "filters-page.style" in k)
-        pages = ["traces", "filters", "plots", "scaling", "timelines",
-                 "explorer", "events", "agents"]
+        pages = ["traces", "filters", "initialization", "plots", "scaling",
+                 "timelines", "explorer", "events", "agents", "memory", "gc"]
         for name in pages:
             self.assertEqual(
                 [style["display"] for style in page(name)],
                 ["block" if name == item else "none" for item in pages],
             )
+        memory = callbacks["shared-memory-content.children"]
+        neighborhoods = str(trace("InstrumentationNeighborhoods"))
+        self.assertEqual(memory("traces", neighborhoods, None, 1), [])
+        graphs = memory("memory", neighborhoods, None, 1)
+        self.assertGreater(sum(graphs[0].figure.data[0].y), 0)
+        self.assertEqual(len(graphs[0].figure.data), 2)
         scan = next(v for k, v in callbacks.items() if "directories.options" in k)
         catalog = scan(str(SAMPLE.parent), 0, str(SAMPLE), None)[1]
         self.assertEqual(catalog["first"], str(SAMPLE))

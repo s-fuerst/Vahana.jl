@@ -7,6 +7,39 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
+TIMINGS = {
+    "gc_pause": "GC",
+    "compile": "Compilation",
+    "recompile": "Recompilation",
+}
+COUNTER_MS = {"gc_pause": "gc_ms", "compile": "compile_ms",
+              "recompile": "recompile_ms"}
+SHARES = {COUNTER_MS[k]: f"{name} share (%)" for k, name in TIMINGS.items()}
+TIME_COLUMNS = ["duration_ms", *SHARES]
+
+
+def timing_totals(rows, keys, operation="sum"):
+    """Keep a counter missing if any contributing observation is missing."""
+    groups = rows.groupby(keys, sort=False)
+    values = groups[TIME_COLUMNS]
+    result = values.agg(operation)
+    return result.where(values.count().eq(groups.size(), axis=0))
+
+
+def timing_shares(totals):
+    duration = totals.duration_ms.replace(0, np.nan)
+    return totals[list(SHARES)].div(duration, axis=0).mul(100).rename(
+        columns=SHARES,
+    )
+
+
+def _with_counters(events):
+    values = {}
+    for key, column in COUNTER_MS.items():
+        values[column] = events.get(f"{key}_ns", np.nan) / 1e6
+    return events.assign(**values)
+
+
 PRE_PHASES = [
     "prepare_read", "prepare_write", "prepare_spatial", "prepare_random",
 ]
@@ -26,6 +59,10 @@ PHASES = PRE_PHASES + CELL_PHASES + RANDOM_PHASES + ["transition"] + POST_PHASES
 COLLECTIVES = {
     "alltoall", "alltoallv", "allreduce", "win_fence", "allgather", "allgatherv",
 }
+PLOT_COLORS = [
+    "#08786f", "#b94b19", "#636efa", "#ab63fa", "#19d3f3",
+    "#ff6692", "#b6e880", "#ff97ff", "#fecb52",
+]
 
 
 # Aggregate phases can contain MPI without a mechanism-level event.
@@ -58,18 +95,16 @@ def phases(events: pd.DataFrame) -> pd.DataFrame:
         events.context.eq("apply")
         & events.label.ne("apply_total")
         & ~events.label.str.startswith(("barrier", "ready_wait_"))
-    ].copy()
-    columns = ["transition_nr", "rank", "phase", "duration_ms", "gc_ms"]
-    if app.empty:
-        return pd.DataFrame(columns=columns)
-    app["gc_ms"] = app.gc_pause_ns / 1e6
+    ]
     keys = ["transition_nr", "rank"]
-    times = ["duration_ms", "gc_ms"]
-    individual = (
-        app.groupby(keys + ["label"], sort=False, as_index=False)[times]
-        .sum(min_count=1)
-        .rename(columns={"label": "phase"})
-    )
+    columns = [*keys, "phase", *TIME_COLUMNS]
+    if app.empty:
+        return pd.DataFrame(columns=columns).astype(
+            {col: float for col in TIME_COLUMNS}
+        )
+    app = _with_counters(app)
+    individual = timing_totals(app, keys + ["label"]).reset_index()
+    individual.rename(columns={"label": "phase"}, inplace=True)
     # Sort once, keeping the original order of rank/call groups.
     app["batch"] = app.groupby(keys, sort=False).ngroup()
     app = app.sort_values(
@@ -126,26 +161,30 @@ def phases(events: pd.DataFrame) -> pd.DataFrame:
                 selected[name].append(row)
         for name, local in selected.items():
             if local:
-                gc_values = [r.gc_pause_ns for r in local]
-                extra.append({"transition_nr": nr, "rank": rank, "phase": name,
-                              "duration_ms": sum(r.duration_ms for r in local),
-                              "gc_ms": sum(gc_values) / 1e6 if all(pd.notna(x) for x in gc_values) else np.nan})
-    return pd.concat([individual[columns], pd.DataFrame(extra, columns=columns)], ignore_index=True)
+                extra.append({
+                    "transition_nr": nr, "rank": rank, "phase": name,
+                    **{c: sum(getattr(r, c) for r in local)
+                       for c in TIME_COLUMNS},
+                })
+    if extra:
+        individual = pd.concat([individual, pd.DataFrame(extra)],
+                               ignore_index=True)
+    return individual[columns]
 
 
 def transition_summary(events: pd.DataFrame, all_names: list[str], phase: str | list[str], phase_data: pd.DataFrame) -> pd.DataFrame:
     selected = [phase] if isinstance(phase, str) else phase
     metadata = events.loc[events.label == "apply_total", ["transition_nr", "caller"]].drop_duplicates()
-    ranked = _selected_phase_rows(phase_data, selected).groupby(
-        ["transition_nr", "rank"], as_index=False
-    ).agg(
-        duration_ms=("duration_ms", "sum"),
-        gc_ms=("gc_ms", lambda s: s.sum(min_count=1)),
-    ).merge(metadata, on="transition_nr", how="inner")
+    rows = _selected_phase_rows(phase_data, selected)
+    ranked = timing_totals(rows, ["transition_nr", "rank"]).reset_index()
+    ranked = ranked.merge(metadata, on="transition_nr", how="inner")
     calls = ranked.groupby(["caller", "transition_nr"], as_index=False).duration_ms.max()
-    timing = calls.groupby("caller").duration_ms.agg(Calls="count", **{"Mean phase (ms)": "mean", "Max phase (ms)": "max"})
-    gc = ranked.groupby("caller").agg(duration=("duration_ms", "sum"), gc=("gc_ms", lambda s: s.sum(min_count=1)))
-    gc["GC share (%)"] = 100 * gc.gc / gc.duration.replace(0, np.nan)
+    timing = calls.groupby("caller").duration_ms.agg(
+        Calls="count",
+        **{"Min phase (ms)": "min", "Mean phase (ms)": "mean",
+           "Max phase (ms)": "max"},
+    )
+    shares = timing_shares(timing_totals(ranked, "caller"))
     comm = events[events.context == "apply"].groupby("caller")[["send_bytes", "recv_bytes"]].sum() / (1024 ** 2)
     comm.columns = ["Apply sent (MiB)", "Apply received (MiB)"]
     apply_calls = events.loc[events.label == "apply_total", ["transition_nr", "rank", "caller"]].drop_duplicates()
@@ -158,7 +197,9 @@ def transition_summary(events: pd.DataFrame, all_names: list[str], phase: str | 
     per_rank = apply_calls.merge(barriers, on=["transition_nr", "rank"], how="left")
     per_rank["duration_ms"] = per_rank.duration_ms.fillna(0)
     barrier_mean = per_rank.groupby("caller").duration_ms.mean().rename("Mean apply barrier (ms)")
-    result = pd.DataFrame({"Transition": all_names}).set_index("Transition").join(timing).join(gc[["GC share (%)"]]).join(comm).join(barrier_mean).reset_index()
+    result = (pd.DataFrame({"Transition": all_names}).set_index("Transition")
+              .join(timing).join(shares).join(comm).join(barrier_mean)
+              .reset_index())
     return result.round(2).replace({np.nan: None})
 
 
@@ -176,12 +217,15 @@ def selected_summary(events: pd.DataFrame, names: list[str], selected_phases: li
 
 
 def transition_totals(events: pd.DataFrame, names: list[str], selected_phases: list[str], phase_data: pd.DataFrame) -> dict | None:
-    """Sum displayed per-transition phase times; retain weighted GC and byte totals."""
+    """Sum displayed times; retain weighted shares and byte totals."""
     total = selected_summary(events, names, selected_phases, phase_data)
     if total is None:
         return None
     rows = transition_summary(events, names, selected_phases, phase_data)
-    for column in ("Mean phase (ms)", "Max phase (ms)", "Mean apply barrier (ms)"):
+    for column in (
+        "Min phase (ms)", "Mean phase (ms)", "Max phase (ms)",
+        "Mean apply barrier (ms)",
+    ):
         values = pd.to_numeric(rows[column], errors="coerce")
         total[column] = round(float(values.sum()), 2) if values.notna().any() else None
     return total
@@ -192,45 +236,91 @@ def phase_summary(events: pd.DataFrame, phase_data: pd.DataFrame) -> pd.DataFram
     ids = events.loc[events.label.eq("apply_total"), "transition_nr"]
     data = phase_data[phase_data.transition_nr.isin(ids)]
     keys = ["phase", "transition_nr", "rank"]
-    times = ["duration_ms", "gc_ms"]
-    ranked = data.groupby(keys)[times].sum(min_count=1)
+    ranked = timing_totals(data, keys)
     calls = ranked.duration_ms.groupby(level=[0, 1]).max()
-    result = calls.groupby(level=0).agg(["count", "mean", "max"])
-    result.columns = ["Calls", "Mean phase (ms)", "Max phase (ms)"]
-    totals = ranked.groupby(level=0).sum(min_count=1)
-    duration = totals.duration_ms.replace(0, np.nan)
-    result["GC share (%)"] = 100 * totals.gc_ms / duration
+    result = calls.groupby(level=0).agg(["count", "min", "mean", "max"])
+    result.columns = [
+        "Calls", "Min phase (ms)", "Mean phase (ms)", "Max phase (ms)",
+    ]
+    result = result.join(timing_shares(timing_totals(ranked, "phase")))
     return result.reindex(PHASES).rename_axis("Phase").reset_index().round(2)
 
 
 def step_figure(runs: list[tuple[str, pd.DataFrame]], names: list[str], cumulative: bool,
                 selected_phases: list[str] | None = None,
-                phase_data: list[pd.DataFrame] | None = None) -> go.Figure:
+                phase_data: list[pd.DataFrame] | None = None,
+                overlay: str = "none") -> go.Figure:
     """Compare apply totals, or max-rank sums of selected phases, by step."""
     if selected_phases is not None and (phase_data is None or len(phase_data) != len(runs)):
         raise ValueError("Phase data is required for each trace when filtering phases")
     fig = go.Figure()
+    unavailable = []
     for index, (label, events) in enumerate(runs):
         rows = events[(events.label == "apply_total") & events.caller.isin(names)]
         if selected_phases is None:
-            calls = rows.groupby(["transition_nr", "step"], as_index=False).duration_ms.max()
+            by_rank = _with_counters(rows)
         else:
             metadata = rows[["transition_nr", "step"]].drop_duplicates()
             selected = _selected_phase_rows(phase_data[index], selected_phases)
-            by_rank = selected.groupby(["transition_nr", "rank"], as_index=False).duration_ms.sum()
-            calls = by_rank.groupby("transition_nr", as_index=False).duration_ms.max().merge(metadata, on="transition_nr", how="inner")
-        steps = calls.groupby("step", as_index=False).duration_ms.sum().sort_values("step")
+            by_rank = timing_totals(selected, ["transition_nr", "rank"])
+            by_rank = by_rank.reset_index().merge(metadata, on="transition_nr")
+        calls = timing_totals(by_rank, ["transition_nr", "step"], "max")
+        steps = timing_totals(calls, "step").sort_index()
         if cumulative:
-            steps["duration_ms"] = steps.duration_ms.cumsum()
-        fig.add_scatter(x=steps.step, y=steps.duration_ms, mode="lines+markers", name=label)
+            steps = steps.cumsum(skipna=False)
+        steps = steps.reset_index()
+        color = PLOT_COLORS[index % len(PLOT_COLORS)]
+        fig.add_scatter(
+            x=steps.step,
+            y=steps.duration_ms,
+            mode="lines+markers",
+            name=label,
+            line=dict(color=color, width=2.5),
+            marker=dict(line=dict(color="white", width=1)),
+        )
+        if overlay != "none" and not steps.empty:
+            values = steps[COUNTER_MS[overlay]]
+            short = (label.split(": ", 1)[0] if label.startswith("Trace ")
+                     else label)
+            caption = f"{short} · {TIMINGS[overlay]}"
+            if values.isna().all():
+                unavailable.append(short)
+                continue
+            if values.isna().any():
+                caption += " (incomplete)"
+            fig.add_scatter(
+                x=steps.step, y=values, mode="lines+markers", name=caption,
+                line=dict(color=color, dash="dash", width=2),
+                marker=dict(symbol="diamond-open"), connectgaps=False,
+            )
+    if unavailable:
+        fig.add_annotation(
+            xref="paper", yref="paper", x=1, y=1, showarrow=False,
+            text=f"{TIMINGS[overlay]} unavailable: {', '.join(unavailable)}",
+            bgcolor="rgba(255,255,255,0.9)",
+        )
     title = ", ".join(names) if names else "No transitions"
     metric = "Apply duration" if selected_phases is None else "Selected phase duration"
     phase_label = "" if selected_phases is None else f" — {', '.join(selected_phases) if selected_phases else 'No phases'}"
-    fig.update_layout(title=f"{metric} by step — {title}{phase_label} — {'Cumulative' if cumulative else 'Per step'}", xaxis_title="Step", yaxis_title="Cumulative duration (ms)" if cumulative else "Duration (ms)")
+    fig.update_layout(
+        template="plotly_white",
+        height=455,
+        margin=dict(t=40, b=55),
+        legend=dict(orientation="h", y=1.03, yanchor="bottom"),
+        title=f"{metric} by step — {title}{phase_label} — "
+              f"{'Cumulative' if cumulative else 'Per step'}",
+        xaxis_title="Step",
+        yaxis_title="Cumulative duration (ms)"
+                    if cumulative else "Duration (ms)",
+    )
     return fig
 
 
-def phase_figure(events: pd.DataFrame, phase_data: pd.DataFrame, names: list[str], phase: str | list[str], step: int | list[int] | None, active_name: str, ranks: list[int] | None = None) -> go.Figure:
+def phase_figure(events: pd.DataFrame, phase_data: pd.DataFrame,
+                 names: list[str], phase: str | list[str],
+                 step: int | list[int] | None, active_name: str,
+                 ranks: list[int] | None = None,
+                 overlay: str = "gc_pause") -> go.Figure:
     selected = [phase] if isinstance(phase, str) else phase
     meta = events.loc[events.label == "transition", ["transition_nr", "caller", "step"]].drop_duplicates()
     data = _selected_phase_rows(phase_data, selected).merge(
@@ -243,17 +333,48 @@ def phase_figure(events: pd.DataFrame, phase_data: pd.DataFrame, names: list[str
     if selected_steps is not None:
         data = data[data.step.isin(selected_steps)]
     xcol = "transition_nr" if selected_steps is not None or len(names) != 1 else "step"
-    data = data.groupby([xcol, "rank"], as_index=False).agg(duration_ms=("duration_ms", "sum"), gc_ms=("gc_ms", lambda s: s.sum(min_count=1))).sort_values([xcol, "rank"])
+    data = timing_totals(data, [xcol, "rank"]).sort_index().reset_index()
     fig = go.Figure()
-    for rank, sub in data.groupby("rank"):
-        x = sub[xcol].astype(str)
-        gc = sub.gc_ms.fillna(0)
-        fig.add_bar(x=x, y=(sub.duration_ms-gc).clip(lower=0), name=f"Rank {rank}", legendgroup=str(rank), offsetgroup=str(rank))
-        fig.add_bar(x=x, y=gc, name=f"Rank {rank} GC", legendgroup=str(rank), offsetgroup=str(rank), marker_pattern_shape="/", showlegend=False)
+    for index, (rank, sub) in enumerate(data.groupby("rank")):
+        text = []
+        for row in sub.itertuples():
+            lines = [f"Duration: {row.duration_ms:.4f} ms"]
+            for key, name in TIMINGS.items():
+                value = getattr(row, COUNTER_MS[key])
+                lines.append(f"{name}: unavailable" if pd.isna(value)
+                             else f"{name}: {value:.4f} ms")
+            text.append("<br>".join(lines))
+        common = dict(
+            x=sub[xcol].astype(str), legendgroup=str(rank),
+            offsetgroup=str(rank), hovertext=text,
+            hovertemplate="%{x}<br>%{hovertext}<extra>Rank " + str(rank)
+                          + "</extra>",
+            marker_color=PLOT_COLORS[index % len(PLOT_COLORS)],
+        )
+        duration = sub.duration_ms
+        if overlay != "none":
+            hatched = sub[COUNTER_MS[overlay]].clip(lower=0, upper=duration)
+            duration = duration - hatched.fillna(0)
+        fig.add_bar(**common, y=duration, name=f"Rank {rank}")
+        if overlay != "none" and hatched.notna().any():
+            fig.add_bar(**common, y=hatched, marker_pattern_shape="/",
+                        name=f"Rank {rank} {TIMINGS[overlay]}",
+                        showlegend=False)
     if selected_steps is not None:
         ticks = meta[meta.step.isin(selected_steps) & meta.caller.isin(names)].sort_values("transition_nr").drop_duplicates("transition_nr")
         ticktext = ticks.caller if len(selected_steps) == 1 else ticks.step.astype(str) + " · " + ticks.caller
         fig.update_xaxes(tickmode="array", tickvals=ticks.transition_nr.astype(str), ticktext=ticktext, tickangle=-45)
     phase_label = ", ".join(selected) if selected else "No phases"
-    fig.update_layout(barmode="stack", title=f"{phase_label} by {'step' if xcol == 'step' else 'transition'} and rank — {active_name}", xaxis_title="Step" if xcol == "step" else "Transition", yaxis_title="Duration (ms)")
+    fig.update_layout(
+        template="plotly_white",
+        height=455,
+        margin=dict(t=40, b=55),
+        legend=dict(orientation="h", y=1.03, yanchor="bottom"),
+        barmode="stack",
+        title=f"{phase_label} by "
+              f"{'step' if xcol == 'step' else 'transition'} "
+              f"and rank — {active_name}",
+        xaxis_title="Step" if xcol == "step" else "Transition",
+        yaxis_title="Duration (ms)",
+    )
     return fig

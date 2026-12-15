@@ -491,10 +491,10 @@ function _node_cell_build_prepared(
         if sparse
             _check_shared_window_size(UInt64, nkeys)
         end
-        records = _allocate_shared_buffer(R, nrecords, comm)
-        offsets = _allocate_shared_buffer(Int, total_offsets, comm)
+        records = _allocate_shared_buffer(R, nrecords, comm; sim)
+        offsets = _allocate_shared_buffer(Int, total_offsets, comm; sim)
         cell_keys = if sparse
-            _allocate_shared_buffer(UInt64, nkeys, comm)
+            _allocate_shared_buffer(UInt64, nkeys, comm; sim)
         end
 
         (records, offsets, cell_keys)
@@ -624,10 +624,10 @@ on all ranks of the node.
 """
 function geom_release!(sim, runtime::NodeCellRuntime)
     prepared = runtime.prepared
-    _free_shared_window(prepared.records.window)
-    _free_shared_window(prepared.offsets.window)
+    _free_shared_window(prepared.records.window; sim)
+    _free_shared_window(prepared.offsets.window; sim)
     if prepared isa NodeCellSparsePrepared
-        _free_shared_window(prepared.keys.window)
+        _free_shared_window(prepared.keys.window; sim)
     end
     nothing
 end

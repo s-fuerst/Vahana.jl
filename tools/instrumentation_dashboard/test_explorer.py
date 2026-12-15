@@ -36,6 +36,17 @@ class ExplorerTests(unittest.TestCase):
                 if metric == "relative":
                     np.testing.assert_allclose(layer.z[:, 0], [1.5, 0.5])
 
+    def test_compiler_heatmaps_use_only_apply_totals(self):
+        data = self.events.assign(compile_ns=[2e6, np.nan, 0],
+                                  recompile_ns=[1e6, np.nan, 0])
+        events = pd.concat([data, data.assign(label="transition")])
+        calls = selected_calls(events, ["c1", "c2"], [2, 7], None)
+        for metric, ms in [("compile", 2), ("recompile", 1)]:
+            fig, _ = overview(calls, events, metric, "slow")
+            z = fig.data[0].z
+            self.assertTrue(np.isnan(z[0, 0]))
+            np.testing.assert_equal(z[1], [ms, 0])
+
     def test_clock_offsets_and_gaps(self):
         layer = compact_timeline(self.calls, [2, 7])
         self.assertEqual(layer.z.shape, (2, BINS))

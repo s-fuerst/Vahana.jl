@@ -24,11 +24,11 @@ function _publish_agent_window!(
 
         win, segments = if rebuild
             if oldwin !== nothing
-                MPI.free(oldwin)
+                _mpi_shared_free(sim, oldwin)
             end
             reserved = resize_here ? n + cld(n, 20) : capacity
-            newwin, local_segment = MPI.Win_allocate_shared(
-                Array{T}, reserved, mpi.shmcomm,
+            newwin, local_segment = _mpi_shared_alloc(
+                sim, Array{T}, T, reserved, mpi.shmcomm,
             )
             newsegments = [
                 i == slot ? local_segment : shared_array(T, newwin, i - 1)
@@ -513,10 +513,9 @@ function construct_agent_methods(T::DataType, typeinfos, simsymbol)
     # used in copy_simulation!
     @eval function copy_shm!(sim, ::Type{$T})
         if ! $stateless
-            (@windows($T).shmstate, sarr) = 
-                MPI.Win_allocate_shared(Array{$T},
-                                        length(@readstate($T)),
-                                        mpi.shmcomm)
+            (@windows($T).shmstate, sarr) = _mpi_shared_alloc(
+                sim, Array{$T}, $T, length(@readstate($T)), mpi.shmcomm,
+            )
 
             memcpy!(sarr, @readstate($T),
                     length(@readstate($T)) * sizeof($T))
@@ -529,10 +528,9 @@ function construct_agent_methods(T::DataType, typeinfos, simsymbol)
                   for i in 1:mpi.shmsize ]
         end
         if $mortal
-            (@windows($T).shmdied, sarr) = 
-                MPI.Win_allocate_shared(Array{Bool},
-                                        length(@readdied($T)),
-                                        mpi.shmcomm)
+            (@windows($T).shmdied, sarr) = _mpi_shared_alloc(
+                sim, Array{Bool}, Bool, length(@readdied($T)), mpi.shmcomm,
+            )
 
             memcpy!(sarr, @readdied($T),
                     length(@readdied($T)) * sizeof(Bool))
@@ -608,11 +606,13 @@ function construct_agent_methods(T::DataType, typeinfos, simsymbol)
         You can not call mapreduce inside of a transition function."""
         emptyval = val4empty(op; kwargs...)
 
-        # Lazy-Record: mapreduce is called outside of apply!, so it opens
-        # its own top-level record (context :mapreduce, caller untouched
-        # via func = :none) and resets the context afterwards. The
-        # transition_nr invariant holds: no num_transitions increment
-        # inside the instrumented interval.
+        # Preserve the enclosing setup phase across the mapreduce record.
+        if instrumentation_enabled()
+            inst = sim.instrumentation
+            previous_context = inst.current_context
+            previous_caller = inst.current_caller
+        end
+
         _inst_set_context!(sim, :mapreduce)
         _inst_begin!(sim, :mapreduce, $T)
         if $immortal
@@ -648,7 +648,11 @@ function construct_agent_methods(T::DataType, typeinfos, simsymbol)
         end
 
         _inst_end!(sim, :mapreduce, $T)
-        _inst_set_context!(sim, :none)
+
+        if instrumentation_enabled()
+            inst.current_context = previous_context
+            inst.current_caller = previous_caller
+        end
 
         _log_info(sim, "<End> mapreduce agents")
         

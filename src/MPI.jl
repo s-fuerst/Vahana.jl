@@ -2,6 +2,37 @@ using MPI
 
 using Logging
 
+@inline function _inst_shared_memory!(sim, label, bytes)
+    if sim !== nothing && instrumentation_enabled() && bytes > 0
+        _inst_phase(sim, label; kind = :shared_memory, items = bytes) do
+            nothing
+        end
+    end
+    nothing
+end
+
+@inline function _mpi_shared_alloc(sim, storage, ::Type{T}, n, comm) where {T}
+    result = MPI.Win_allocate_shared(storage, n, comm)
+    if sim !== nothing && instrumentation_enabled()
+        _inst_shared_memory!(sim, :shared_alloc, n * sizeof(T))
+    end
+    result
+end
+
+@inline function _mpi_shared_free(sim, window)
+    bytes = if sim !== nothing && instrumentation_enabled()
+        nbytes, _, _ = MPI.Win_shared_query(
+            Ptr{UInt8}, window; rank = mpi.shmrank,
+        )
+        nbytes
+    else
+        0
+    end
+    MPI.free(window)
+    _inst_shared_memory!(sim, :shared_free, bytes)
+    nothing
+end
+
 # Query windows allocated for T without MPI.jl's displacement-size check:
 # MPICH 5 may return a zero displacement unit for an empty remote segment.
 # Nonempty arrays refer to window memory and must not outlive the window.
@@ -30,9 +61,9 @@ function _check_shared_window_size(::Type{T}, n::Int) where {T}
 end
 
 # After checking the size, collectively allocate storage on rank zero.
-function _allocate_shared_buffer(::Type{T}, n::Int, comm) where {T}
+function _allocate_shared_buffer(::Type{T}, n::Int, comm; sim=nothing) where {T}
     local_n = MPI.Comm_rank(comm) == 0 ? n : 0
-    window, _ = MPI.Win_allocate_shared(Ptr{T}, local_n, comm)
+    window, _ = _mpi_shared_alloc(sim, Ptr{T}, T, local_n, comm)
     values = shared_array(T, window, 0)
     MPI.API.MPI_Win_lock_all(0, window)
     SharedBuffer(window, values)
@@ -46,9 +77,9 @@ function _publish_shared_windows(sim, windows, comm)
 end
 
 # Close the access epoch and collectively free the window.
-function _free_shared_window(window::MPI.Win)
+function _free_shared_window(window::MPI.Win; sim=nothing)
     MPI.API.MPI_Win_unlock_all(window)
-    MPI.free(window)
+    _mpi_shared_free(sim, window)
     nothing
 end
 

@@ -11,15 +11,24 @@ from dash import Dash, Input, Output, State, dash_table, dcc, html, no_update
 from dash.exceptions import PreventUpdate
 from dash.dash_table.Format import Format, Group, Scheme
 
-from analysis import PHASES, PRE_PHASES, POST_PHASES, phases, phase_figure, phase_summary, selected_summary, step_figure, transition_summary, transition_totals
+from analysis import (
+    PHASES, PRE_PHASES, POST_PHASES, SHARES, TIMINGS, _selected_phase_rows,
+    phases, phase_figure, phase_summary, selected_summary, step_figure,
+    timing_shares, timing_totals, transition_summary, transition_totals,
+)
 from explorer import explorer_layout, register_explorer
 from scaling import cached_measure
 from scaling_view import page_options, register_scaling, scaling_layout
+from run_comparison import comparison_layout, comparison_view, summarize
 from trace_controls import (
     catalog_for, parameter_controls, register_selectors, source_controls,
 )
 from fast_reader import load_trace
 from hdf5_reader import _resolve_files
+from initialization import init_events
+from initialization_view import initialization_layout, register_initialization
+from shared_memory import register_shared_memory, shared_memory_layout
+from gc_view import gc_layout, register_gc
 from event_views import (
     align_event_timelines,
     event_table_frame,
@@ -28,8 +37,8 @@ from event_views import (
 )
 
 CARD = {"background": "white", "borderRadius": "12px"}
-PAGES = ("Traces", "Filters", "Plots", "Scaling", "Timelines", "Explorer",
-         "Events", "Agents")
+PAGES = ("Traces", "Filters", "Initialization", "Plots", "Scaling",
+         "Timelines", "Explorer", "Events", "Agents", "Memory", "GC")
 
 
 def parse_step_range(value: str | None) -> tuple[int, int] | None:
@@ -114,6 +123,7 @@ def _cached_trace(path: str, files: tuple[tuple[str, int, int], ...]) -> pd.Data
 # lru_cache alone allows concurrent callbacks to repeat a cold computation.
 _trace_lock = Lock()
 _phase_lock = Lock()
+_init_lock = Lock()
 
 
 def get_trace(path: str) -> pd.DataFrame:
@@ -127,6 +137,18 @@ def _cached_phases(path: str, files: tuple[tuple[str, int, int], ...]) -> pd.Dat
     with _trace_lock:
         events = _cached_trace(path, files)
     return phases(events)
+
+
+@lru_cache(maxsize=4)
+def _cached_init(path, files):
+    with _trace_lock:
+        events = _cached_trace(path, files)
+    return init_events(events)
+
+
+def get_init(path):
+    with _init_lock:
+        return _cached_init(*_signature(path))
 
 
 def get_phases(path: str) -> pd.DataFrame:
@@ -170,6 +192,7 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             source_controls(initial_directory),
             parameter_controls(),
             html.Div(id="trace-summary"),
+            comparison_layout(),
             html.Div(id="load-error", style={"color": "#a21d1d"}),
             html.Section(id="filters-page", children=[
                 html.H2("Step selection"),
@@ -177,6 +200,11 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 dcc.Input(id="step-range", type="text", value="all", placeholder="all or 5-7", debounce=True),
                 html.Div(id="step-range-error", style={"color": "#a21d1d"}),
                 html.H2("Phase selection"),
+                html.P("All three tables show GC, compilation and "
+                       "recompilation as shares of rank-local phase time. "
+                       "Compilation includes recompilation. Shares are "
+                       "duration-weighted. Blank values or dashes mean "
+                       "unavailable, not zero."),
                 html.P("Select one or more phases. Pre/Post select the named individual phases; they do not reproduce the former dynamically calculated local-work aggregates. Phase metrics cover all transitions in the active trace and selected steps."),
                 html.Button("Select all", id="phase-all", n_clicks=0),
                 html.Button("Remove all", id="phase-none", n_clicks=0),
@@ -190,22 +218,46 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 html.Button("Remove all", id="remove-all", n_clicks=0, style={"marginLeft": "8px"}),
                 dash_table.DataTable(id="transition-table", row_selectable="multi", selected_row_ids=[], data=[], columns=[], sort_action="native", style_table={"overflowX": "auto"}, style_cell={"padding": "7px", "textAlign": "left", "minWidth": "105px"}),
                 html.Div(id="transition-total"),
-                html.P("Mean and max phase duration use the maximum rank duration per call. Mean apply barrier time sums recorded barrier events per call and rank, then averages over calls and ranks; it covers the whole apply, independent of selected phases. Missing barrier events count as zero. The selected-transition total sums displayed time means and maxima; maxima may occur in different calls. GC share is total rank-local GC pause divided by total phase duration. Byte fields are recorded volumes, not necessarily physical traffic."),
+                html.P("Mean and max use the maximum rank duration per call. "
+                       "Mean apply barrier time sums barriers per call and "
+                       "rank, then averages across calls and ranks. It covers "
+                       "the whole apply; missing barriers count as zero. "
+                       "The total sums displayed means and maxima, which may "
+                       "occur in different calls. Bytes are recorded volumes, "
+                       "not necessarily physical traffic."),
                 html.H2("Rank selection"),
-                html.P("Select ranks for the phase and agent plots. The run comparison and other table metrics continue to use all ranks. Mean phase time is the sum of selected phases per call, averaged over recorded calls. The total row averages these rank means; GC share is duration-weighted."),
+                html.P("Rank selection affects the phase and agent plots. "
+                       "The step comparison and other tables use all ranks. "
+                       "Mean phase time sums selected phases per call, then "
+                       "averages over calls. The total averages rank means."),
                 html.Button("Select all", id="rank-all", n_clicks=0),
                 html.Button("Remove all", id="rank-none", n_clicks=0, style={"marginLeft": "8px"}),
                 dash_table.DataTable(id="rank-table", row_selectable="multi", selected_row_ids=[], data=[], columns=[], sort_action="native", style_table={"overflowX": "auto"}, style_cell={"padding": "7px", "textAlign": "left", "minWidth": "105px"}),
                 html.Div(id="rank-total"),
             ], style={**CARD, "display": "none"}),
+            initialization_layout(),
+            shared_memory_layout(),
+            gc_layout(),
             html.Section(id="plots-page", children=[
                 html.H2("Duration over steps"),
-                html.P("When all phases are selected, this compares apply_total. Otherwise, it compares the sum of the selected phases. For each apply call, the maximum rank duration is counted once; selected calls are summed per step. Barriers are not included in selected-phase sums. This is not necessarily the step's wall-clock duration."),
-                html.Label("Apply duration display"),
+                html.P("Solid lines show apply_total when all phases are "
+                       "selected, otherwise the selected phases without "
+                       "explicit barriers. Dashed lines show the selected "
+                       "counter. Each line sums per-call rank maxima by step; "
+                       "the maxima may come from different ranks. Compilation "
+                       "includes recompilation. Missing measurements leave "
+                       "gaps and interrupt cumulative totals."),
+                html.Label("Dashed line and phase hatching"),
+                dcc.RadioItems(id="plot-overlay", inline=True,
+                               options={"none": "None", **TIMINGS},
+                               value="compile"),
+                html.Label("Duration display"),
                 dcc.RadioItems(id="duration-mode", options=[{"label": "Per step", "value": "step"}, {"label": "Cumulative", "value": "cumulative"}], value="step", inline=True),
                 dcc.Graph(id="step-plot"),
                 html.H2("Phase comparison across ranks"),
-                html.P("Selected individual phase durations are summed. Synchronizing phases may include waiting. Hatched areas indicate GC; missing GC data is not shown as measured zero."),
+                html.P("Hatching shows the selected counter, capped at the "
+                       "bar height. Hover for full values. Synchronizing "
+                       "phases can include waiting."),
                 dcc.Graph(id="phase-plot"),
             ], style=CARD),
             scaling_layout(),
@@ -218,10 +270,14 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                     "to see short events. Time starts at each rank's first "
                     "selected apply; clocks are not globally synchronized. "
                     "Gray bars show apply_total for context. Hatching shows "
-                    "the amount of GC time, not when it occurred. Nested "
-                    "events include their children's GC time. Missing GC data "
-                    "is shown in the tooltip. Gaps need not mean idle time."
+                    "the selected amount, not when it occurred, capped at "
+                    "the bar width. Tooltips show full rank-local counters. "
+                    "Parent events include nested events. Compilation includes "
+                    "recompilation. Gaps need not mean idle time."
                 ),
+                html.Label("Hatching"),
+                dcc.RadioItems(id="timeline-overlay", options=TIMINGS,
+                               value="gc_pause", inline=True),
                 html.H3("Trace 1"), dcc.Graph(id="timeline-event-plot"),
                 html.Div([
                     html.H3("Trace 2"), dcc.Graph(id="timeline-event-plot-2"),
@@ -230,7 +286,18 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             explorer_layout(),
             html.Section(id="events-page", children=[
                 html.H2("Events"),
-                html.P("Events for the active trace, filtered by step, transition, phase and rank. With all transitions and phases selected, all events are shown, including initialization. With selected transitions, events are restricted to those apply calls; with selected phases, only their intervals and nested apply events are shown. Start times are relative to the minimum start of all filtered events, before pagination. MPI clocks are rank-local and are not synchronized; relative start times do not establish cross-rank order. Nanosecond fields are displayed as text to preserve integer precision."),
+                html.P(
+                    "Active trace events filtered by step, transition, "
+                    "phase and rank. With all transitions and phases selected, "
+                    "all events are shown, including initialization. Selected "
+                    "transitions limit events to those apply calls; selected "
+                    "phases show their intervals and nested apply events. "
+                    "Start times are relative to the minimum filtered start "
+                    "before pagination. MPI clocks are rank-local and cannot "
+                    "establish cross-rank order. Nanosecond fields are text "
+                    "for precision. Compilation includes recompilation. "
+                    "Blank compiler times are unavailable, not zero."
+                ),
                 html.Div(id="events-status"),
                 dash_table.DataTable(id="events-table", data=[], columns=[], page_action="custom", page_current=0, page_size=50, page_count=0, sort_action="custom", sort_mode="single", sort_by=[], style_table={"overflowX": "auto"}, style_cell={"padding": "6px", "textAlign": "left", "minWidth": "110px"}),
             ], style={**CARD, "display": "none"}),
@@ -257,6 +324,24 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
         return path if path else no_update
 
     register_selectors(app)
+
+    @app.callback(
+        Output("run-comparison", "hidden"), Output("run-metrics", "children"),
+        Input("page", "value"), Input("trace-1", "value"),
+        Input("trace-2", "value"), Input("run-scope", "value"),
+    )
+    def run_metrics(page, first, second, scope):
+        if page != "traces" or not first:
+            return True, []
+        try:
+            runs = [summarize(get_trace(p), scope)
+                    for p in (first, second) if p]
+            return False, comparison_view(runs)
+        except (ValueError, OSError) as exc:
+            return False, str(exc)
+    register_initialization(app, get_init)
+    register_shared_memory(app, get_trace)
+    register_gc(app, get_trace, parse_step_range)
     register_scaling(app, PAGES,
                      cached_measure(_signature, get_trace, get_phases),
                      parse_step_range)
@@ -372,8 +457,10 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
         if page != "filters":
             raise PreventUpdate
         path = path1 if active == 1 else path2
-        phase_cols = ["Phase", "Mean phase (ms)", "Max phase (ms)", "GC share (%)"]
-        transition_cols = ["Transition", "Mean phase (ms)", "Max phase (ms)", "GC share (%)", "Apply sent (MiB)", "Apply received (MiB)", "Mean apply barrier (ms)"]
+        common = ["Mean phase (ms)", "Max phase (ms)", *SHARES.values()]
+        phase_cols = ["Phase", *common]
+        transition_cols = ["Transition", *common, "Apply sent (MiB)",
+                           "Apply received (MiB)", "Mean apply barrier (ms)"]
         if not path:
             return total_table("Selected phases", None, phase_cols), total_table("Selected transitions", None, transition_cols)
         try:
@@ -450,21 +537,23 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             ranks = pd.DataFrame({"Rank": sorted(int(r) for r in all_events["rank"].unique())})
             events, phase_data = scope_steps(all_events, get_phases(path), step_range)
             calls = events.loc[(events.label == "apply_total") & events.caller.isin(selected_names or []), "transition_nr"].unique()
-            rows = phase_data[phase_data.phase.isin(selected_phases or []) & phase_data.transition_nr.isin(calls)]
-            summary = rows.groupby("rank", as_index=False).agg(
-                _duration=("duration_ms", "sum"), _gc=("gc_ms", lambda s: s.sum(min_count=1)),
-                _calls=("transition_nr", "nunique"),
-            ).rename(columns={"rank": "Rank"})
+            rows = _selected_phase_rows(phase_data, selected_phases or [])
+            rows = rows[rows.transition_nr.isin(calls)]
+            totals = timing_totals(rows, "rank")
+            summary = totals.join(timing_shares(totals).round(2))
+            summary["_calls"] = rows.groupby("rank").transition_nr.nunique()
+            summary = summary.rename_axis("Rank").reset_index().rename(
+                columns={"duration_ms": "_duration"}
+            )
             data = ranks.merge(summary, on="Rank", how="left")
             data["_mean"] = data["_duration"] / data["_calls"].replace(0, float("nan"))
             # Use the same scalar rounding as the selected-ranks total.
             data["Mean phase (ms)"] = data["_mean"].map(
                 lambda value: round(float(value), 2)
             )
-            data["GC share (%)"] = (100 * data["_gc"] / data["_duration"].replace(0, float("nan"))).round(2)
             data["id"] = data.Rank
             data = data.astype(object).where(pd.notna(data), None)
-            columns = ["Rank", "Mean phase (ms)", "GC share (%)"]
+            columns = ["Rank", "Mean phase (ms)", *SHARES.values()]
             return data.to_dict("records"), [{"name": c, "id": c} for c in columns]
         except ValueError:
             return no_update, no_update
@@ -497,11 +586,14 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
         if not measured:
             return html.P("Selected ranks: no phase data.")
         duration = sum(row["_duration"] for row in measured)
-        gc = [row["_gc"] for row in measured if row.get("_gc") is not None]
-        share = round(100 * sum(gc) / duration, 2) if duration and len(gc) == len(measured) else None
         mean = sum(row["_mean"] for row in measured) / len(measured)
-        return total_table("Selected ranks (mean)", {"Mean phase (ms)": round(mean, 2), "GC share (%)": share},
-                           ["Rank", "Mean phase (ms)", "GC share (%)"])
+        result = {"Mean phase (ms)": round(mean, 2)}
+        for column, title in SHARES.items():
+            values = [row.get(column) for row in measured]
+            if duration and all(pd.notna(v) for v in values):
+                result[title] = round(100 * sum(values) / duration, 2)
+        return total_table("Selected ranks (mean)", result,
+                           ["Rank", "Mean phase (ms)", *SHARES.values()])
 
     @app.callback(
         Output("step-plot", "figure"), Output("phase-plot", "figure"),
@@ -511,9 +603,10 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
         Input("step-range", "value"), Input("duration-mode", "value"),
         Input("transition-table", "selected_row_ids"),
         Input("rank-table", "selected_row_ids"), Input("page", "value"),
+        Input("plot-overlay", "value"),
     )
     def plots(path1, path2, active, phase, step_range, mode, selected, ranks,
-              page="plots"):
+              page="plots", overlay="none"):
         if page != "plots":
             raise PreventUpdate
         import plotly.graph_objects as go
@@ -531,7 +624,8 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             overview = step_figure(
                 runs,
                 selected or [], mode == "cumulative",
-                selected_phases=None if all_phases else selected_phases, phase_data=run_phases,
+                selected_phases=None if all_phases else selected_phases,
+                phase_data=run_phases, overlay=overlay,
             )
             try:
                 bounds = parse_step_range(step_range)
@@ -540,7 +634,10 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             selected_steps = None if bounds is None else sorted(
                 int(s) for s in events["step"].dropna().unique() if bounds[0] <= s <= bounds[1]
             )
-            return overview, phase_figure(events, get_phases(path), selected or [], phase or [], selected_steps, Path(path).name, ranks or [])
+            return overview, phase_figure(
+                events, get_phases(path), selected or [], phase or [],
+                selected_steps, Path(path).name, ranks or [], overlay,
+            )
         except Exception as exc:
             error = go.Figure().add_annotation(text=f"Unable to render plots: {exc}", showarrow=False)
             return error, error
@@ -559,9 +656,10 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                   Input("trace-1", "value"), Input("trace-2", "value"),
                   Input("transition-table", "selected_row_ids"), Input("phase-table", "selected_row_ids"),
                   Input("rank-table", "selected_row_ids"),
-                  Input("step-range", "value"), Input("page", "value"))
+                  Input("step-range", "value"), Input("page", "value"),
+                  Input("timeline-overlay", "value"))
     def timelines(path1, path2, names, selected_phases, ranks, step_range,
-                  page="timelines"):
+                  page="timelines", overlay="gc_pause"):
         if page != "timelines":
             raise PreventUpdate
         import plotly.graph_objects as go
@@ -570,7 +668,8 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 return go.Figure().add_annotation(text="Select a trace.", showarrow=False)
             try:
                 filtered, apply_events = filtered_view(path, None, 1, names, selected_phases, ranks, step_range)
-                return event_timeline(filtered, apply_events, Path(path).name)
+                return event_timeline(filtered, apply_events,
+                                      Path(path).name, overlay)
             except Exception as exc:
                 return go.Figure().add_annotation(text=f"Unable to render timeline: {exc}", showarrow=False)
         first = render(path1)
@@ -621,7 +720,7 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 config = {"name": column, "id": column}
                 if column in numeric_columns and column not in exact_text_columns:
                     fmt = Format(group=Group.yes, group_delimiter=",")
-                    if column in ("start_rel_ms", "end_rel_ms", "duration_ms", "gc_pause_ms"):
+                    if column.endswith("_ms"):
                         fmt = Format(group=Group.yes, group_delimiter=",", precision=6, scheme=Scheme.fixed)
                     config.update(type="numeric", format=fmt)
                 columns.append(config)

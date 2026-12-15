@@ -1,12 +1,14 @@
 export Instrumentation, InstEvent
 export enable_instrumentation
 export write_instrumentation, load_instrumentation
+export @instrument
 
 @enum EventContext begin
     EC_none
     EC_apply
     EC_mapreduce
     EC_init
+    EC_setup
 end
 
 @enum EventKind begin
@@ -19,6 +21,7 @@ end
     EK_allgather
     EK_allgatherv
     EK_diagnostic_barrier
+    EK_shared_memory
 end
 
 @enum EventLabel begin
@@ -114,6 +117,24 @@ end
     EL_cell_halo_payload_exchange
     EL_cell_halo_intranode
     EL_cell_halo_internode
+    EL_model_setup
+    EL_user_phase
+    EL_init_total
+    EL_init_prepare
+    EL_partition_graph
+    EL_partition_compute
+    EL_partition_remap
+    EL_init_finalize
+    EL_shared_alloc
+    EL_shared_free
+
+    # --- Synchronized garbage collection ---
+    EL_gc_full
+    EL_gc_minor
+    EL_gc_allreduce_none
+    EL_gc_allreduce_minor
+    EL_gc_allreduce_full
+    EL_gc_allreduce_fallback
 end
 
 # ---------------------------------------------------------------------------
@@ -129,6 +150,7 @@ const _EVENT_CONTEXT_BY_SYMBOL = Dict{Symbol, EventContext}(
     :apply      => EC_apply,
     :mapreduce  => EC_mapreduce,
     :init       => EC_init,
+    :setup      => EC_setup,
 )
 
 const _EVENT_KIND_BY_SYMBOL = Dict{Symbol, EventKind}(
@@ -141,6 +163,7 @@ const _EVENT_KIND_BY_SYMBOL = Dict{Symbol, EventKind}(
     :allgather  => EK_allgather,
     :allgatherv => EK_allgatherv,
     :diagnostic_barrier => EK_diagnostic_barrier,
+    :shared_memory => EK_shared_memory,
 )
 
 const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
@@ -221,6 +244,22 @@ const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
     :cell_halo_payload_exchange => EL_cell_halo_payload_exchange,
     :cell_halo_intranode => EL_cell_halo_intranode,
     :cell_halo_internode => EL_cell_halo_internode,
+    :model_setup => EL_model_setup,
+    :user_phase  => EL_user_phase,
+    :init_total        => EL_init_total,
+    :init_prepare      => EL_init_prepare,
+    :partition_graph   => EL_partition_graph,
+    :partition_compute => EL_partition_compute,
+    :partition_remap   => EL_partition_remap,
+    :init_finalize     => EL_init_finalize,
+    :shared_alloc      => EL_shared_alloc,
+    :shared_free       => EL_shared_free,
+    :gc_full            => EL_gc_full,
+    :gc_minor           => EL_gc_minor,
+    :gc_allreduce_none  => EL_gc_allreduce_none,
+    :gc_allreduce_minor => EL_gc_allreduce_minor,
+    :gc_allreduce_full  => EL_gc_allreduce_full,
+    :gc_allreduce_fallback => EL_gc_allreduce_fallback,
 )
 
 # Per-agent timing accumulator used only when diagnostic instrumentation is
@@ -292,6 +331,16 @@ struct InstEvent
     # GC stop-the-world pause time (ns) that occurred on this rank while the
     # event was open; 0 when no collection ran during the event.
     gc_pause_ns::Int64
+    # Inclusive compilation time in ns, or -1 if unavailable.
+    compile_ns::Int64
+    # Recompilation time in ns, included in compile_ns, or -1.
+    recompile_ns::Int64
+    # Bytes allocated during the event, or -1 if unavailable.
+    allocated_bytes::Int64
+    # Number of garbage collection pauses during the event.
+    gc_pauses::Int64
+    # Number of full garbage collection sweeps during the event.
+    gc_full_sweeps::Int64
 end
 
 
@@ -328,6 +377,14 @@ end
 #     end
 # end
 
+const InstStackEntry = Tuple{
+    Symbol,
+    DataType,
+    Int64,
+    Base.GC_Num,
+    NTuple{2, UInt64}
+}
+
 mutable struct Instrumentation
     events::Vector{InstEvent}
     # copied into the events at _inst_end!; after apply! -> nothing
@@ -336,12 +393,12 @@ mutable struct Instrumentation
     current_context::Symbol
     # func -> name cache
      func_labels::Dict{Any, Symbol}
-    # (label, type, t0, gc_num_at_start); LIFO nesting
-    stack::Vector{Tuple{Symbol, DataType, Int64, Base.GC_Num}}
+    # LIFO stack of event identity and initial timing counters.
+    stack::Vector{InstStackEntry}
 
     function Instrumentation()
         new(InstEvent[], nothing, :none,
-            Dict{Any, Symbol}(), Tuple{Symbol, DataType, Int64, Base.GC_Num}[])
+            Dict{Any, Symbol}(), InstStackEntry[])
     end
 end
 
@@ -349,6 +406,8 @@ end
 # this gets changed
 instrumentation_enabled() = false
 diagnostics_enabled() = false
+
+const _inst_compile_timing_active = Ref(false)
 
 """
     enable_instrumentation(enable::Bool, diagnostic::Bool = false)
@@ -361,6 +420,10 @@ Like `enable_asserts`, changes take effect only after a world-age barrier
 When `enable` is set to true, this function also calls [`create_enum_converter`](@ref)
 and [`create_string_converter`](@ref), as this functionality is utilized to
 store the instrumentation to the HDF5 file.
+
+Instrumentation also enables process-wide compiler timing.
+Each event records inclusive compilation and recompilation times
+in nanoseconds. Recompilation time is included in compilation time.
 
 The `diagnostic` argument additionally enables diagnostic instrumentation:
 per-agent transition timings recorded as `:transition_stats` events and
@@ -379,17 +442,20 @@ function enable_instrumentation(enable::Bool, diagnostic::Bool = false)
     else
         @eval instrumentation_enabled() = false
     end
+    if _inst_compile_timing_active[] != enable
+        Base.cumulative_compile_timing(enable)
+        _inst_compile_timing_active[] = enable
+    end
     @eval diagnostics_enabled() = $(enable && diagnostic)
     nothing
 end
 
-# Stack: begin = push(label, type, time_ns, gc_num), end = pop -> duration
-# and GC pause time. LIFO covers nested phases. label/type come from the stack
-# entry; the parameters at end are used for consistency checks only.
+# Capture wall-clock, GC and compiler counters for nested events.
 @inline function _inst_begin!(sim, label, type::DataType = Nothing)
     if instrumentation_enabled()
         push!(sim.instrumentation.stack,
-              (label, type, time_ns(), Base.gc_num()))
+              (label, type, time_ns(), Base.gc_num(),
+               Base.cumulative_compile_time_ns()))
     end
     nothing
 end
@@ -402,7 +468,7 @@ end
                   agentstats::Union{Nothing, AgentTimeStats} = nothing)
     if instrumentation_enabled()
         inst = sim.instrumentation
-        (l, t, t0, gc0) = pop!(inst.stack)
+        (l, t, t0, gc0, compile0) = pop!(inst.stack)
         if l !== label
             error("event stack unbalanced: expected label $l, got $label")
         end
@@ -410,8 +476,13 @@ end
             error("event stack unbalanced: expected type $t, got $type")
         end
         now = time_ns()
-        # GC time spent on this rank while the event was open
-        gc_pause_ns = Base.GC_Diff(Base.gc_num(), gc0).total_time
+        compile_ns, recompile_ns =
+            Base.cumulative_compile_time_ns() .- compile0
+        gc_diff = Base.GC_Diff(Base.gc_num(), gc0)
+        gc_pause_ns = gc_diff.total_time
+        allocated_bytes = gc_diff.allocd
+        gc_pauses = gc_diff.pause
+        gc_full_sweeps = gc_diff.full_sweep
         # convert the Symbol API to the fixed-width event representation
         label_id = get(_EVENT_LABEL_BY_SYMBOL, label, nothing)
         label_id === nothing &&
@@ -453,7 +524,12 @@ end
                                      si, ri, sb, rb,
                                      agent_min_ns, agent_max_ns, agent_sum_ns,
                                      agent_sum_sq_hi, agent_sum_sq_lo,
-                                     gc_pause_ns))
+                                     gc_pause_ns,
+                                     compile_ns,
+                                     recompile_ns,
+                                     allocated_bytes,
+                                     gc_pauses,
+                                     gc_full_sweeps))
     end
     nothing
 end
@@ -572,6 +648,97 @@ end
     sim
 end
 
+@inline function _inst_finish_setup!(sim)
+    if instrumentation_enabled()
+        inst = sim.instrumentation
+
+        if !isempty(inst.stack)
+            if length(inst.stack) != 1 ||
+               first(inst.stack)[1] !== :model_setup
+                error("Cannot call finish_init! inside @instrument")
+            end
+
+            _inst_set_context!(sim, :setup)
+            _inst_end!(sim, :model_setup)
+        end
+
+        _inst_set_context!(sim, :none)
+    end
+    nothing
+end
+
+function _inst_begin_user_phase!(sim, name::AbstractString)
+    inst = sim.instrumentation
+
+    if sim.initialized || inst.current_context !== :setup
+        error("@instrument can only be used during model setup")
+    end
+
+    if isempty(name) || ncodeunits(name) > 32
+        error("@instrument requires a name of 1 to 32 bytes")
+    end
+
+    previous = inst.current_caller
+    inst.current_caller = Symbol(name)
+
+    _inst_begin!(sim, :user_phase)
+
+    previous
+end
+
+function _inst_end_user_phase!(sim, previous)
+    inst = sim.instrumentation
+
+    try
+        _inst_end!(sim, :user_phase)
+    finally
+        inst.current_caller = previous
+    end
+
+    nothing
+end
+
+"""
+    @instrument sim name expression
+
+Measure a user-defined operation during model setup, between
+[`create_simulation`](@ref) and [`finish_init!`](@ref).
+
+The name must be a non-empty string of at most 32 UTF-8 bytes.
+Measurement blocks may be nested and need not be executed on
+all MPI ranks.
+
+The expression retains its return value and variable scope.
+When instrumentation is disabled, only the expression is evaluated.
+
+# Example
+```julia
+@instrument sim "Create population" begin
+    population = load_population()
+    create_agents!(sim, population)
+end
+```
+"""
+macro instrument(sim, name, expression)
+    simulation = gensym(:simulation)
+    previous = gensym(:previous)
+
+    cleanup = :(_inst_end_user_phase!($simulation, $previous))
+    measured = Expr(:tryfinally, esc(expression), cleanup)
+
+    quote
+        if instrumentation_enabled()
+            local $simulation = $(esc(sim))
+            local $previous = _inst_begin_user_phase!(
+                $simulation, $(esc(name))
+            )
+            $measured
+        else
+            $(esc(expression))
+        end
+    end
+end
+
 @inline function _inst_barrier(sim, comm; kind::Symbol = :barrier)
     _inst_phase(sim, :barrier; kind = kind) do
         MPI.Barrier(comm)
@@ -626,7 +793,7 @@ end
 # Version of the /instrumentation metadata schema (enum-name attributes and
 # format_version). Bump when the /instrumentation layout or the
 # enum-to-integer mapping changes.
-const INST_FORMAT_VERSION = 8
+const INST_FORMAT_VERSION = 14
 
 """Enum member names without their declaration prefix (`EL_`, `EC_`, `EK_`),
 in declaration order"""
@@ -770,7 +937,12 @@ function _inst_event_from_nt(r)
               r.agent_sum_ns,
               r.agent_sum_sq_hi,
               r.agent_sum_sq_lo,
-              r.gc_pause_ns)
+              r.gc_pause_ns,
+              get(r, :compile_ns, Int64(-1)),
+              get(r, :recompile_ns, Int64(-1)),
+              get(r, :allocated_bytes, Int64(-1)),
+              get(r, :gc_pauses, Int64(-1)),
+              get(r, :gc_full_sweeps, Int64(-1)))
 end
 
 """

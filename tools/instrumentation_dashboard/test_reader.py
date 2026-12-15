@@ -55,9 +55,42 @@ class HDF5ReaderTests(unittest.TestCase):
                              expected["rank"].value_counts().to_dict())
             self.assertEqual(actual["label"].tolist(), frame["label"].tolist())
 
+    def test_compiler_counters(self):
+        data, attrs = records(SAMPLE_FILE)
+        self.assertGreaterEqual(attrs["format_version"], 9)
+        for field in ("gc_pauses", "gc_full_sweeps"):
+            data[field] = 2
+            data[field][0] = -1
+        data["allocated_bytes"] = 4096
+        data["allocated_bytes"][0] = -1
+        data["compile_ns"] = 2_000_000
+        data["recompile_ns"] = 0
+        data["compile_ns"][0] = -1
+        data["recompile_ns"][0] = -1
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "compiler.h5"
+            with h5py.File(path, "w") as output:
+                group = output.create_group("instrumentation")
+                for name, value in attrs.items():
+                    group.attrs[name] = value
+                group.create_dataset("events", data=data)
+            for reader in (load_trace, load_instrumentation_hdf5):
+                frame = reader(path)
+                for field in ("gc_pauses", "gc_full_sweeps"):
+                    self.assertEqual(frame[field].isna().sum(), 1)
+                    self.assertTrue(frame[field].dropna().eq(2).all())
+                self.assertEqual(frame.allocated_bytes.isna().sum(), 1)
+                self.assertEqual(frame.allocated_bytes.dropna().min(), 4096)
+                self.assertEqual(frame.compile_ns.isna().sum(), 1)
+                self.assertEqual(frame.recompile_ns.isna().sum(), 1)
+                self.assertEqual(frame.compile_ns.dropna().min(), 2_000_000)
+                self.assertEqual(frame.recompile_ns.dropna().max(), 0)
+
     def test_infers_rank_for_legacy_compound_without_rank_field(self):
         data, attrs = records(SAMPLE_FILE)
-        names = [name for name in data.dtype.names if name != "rank"]
+        omitted = {"rank", "compile_ns", "recompile_ns", "allocated_bytes",
+                   "gc_pauses", "gc_full_sweeps"}
+        names = [name for name in data.dtype.names if name not in omitted]
         dtype = np.dtype([(name, data.dtype.fields[name][0]) for name in names])
         legacy = np.empty(len(data), dtype=dtype)
         for name in names:
@@ -72,9 +105,15 @@ class HDF5ReaderTests(unittest.TestCase):
                 group.attrs["n_events_per_rank"] = counts
                 group.attrs["displace"] = np.cumsum([0] + counts[:-1])
                 group.create_dataset("events", data=legacy)
-            frame = load_instrumentation_hdf5(target)
-            self.assertEqual(frame["rank"].value_counts().to_dict(),
-                             dict(enumerate(counts)))
+            for reader in (load_trace, load_instrumentation_hdf5):
+                frame = reader(target)
+                self.assertEqual(frame["rank"].value_counts().to_dict(),
+                                 dict(enumerate(counts)))
+                self.assertTrue(frame.allocated_bytes.isna().all())
+                self.assertTrue(frame.gc_pauses.isna().all())
+                self.assertTrue(frame.gc_full_sweeps.isna().all())
+                self.assertTrue(frame.compile_ns.isna().all())
+                self.assertTrue(frame.recompile_ns.isna().all())
 
     def test_neighborhood_trace(self):
         old = load_instrumentation_hdf5(NEIGHBORHOODS)

@@ -30,11 +30,13 @@ Julia, designed for large-scale simulations of complex social networks
 
 - **Only make code changes after an explicit request.** Discussions,
   analyses, and design considerations are not approval for changes. Ask
-  explicitly before editing anything in a discussion round.
+  explicitly before editing anything in a discussion round. The only
+  exception are code changes for the instrumentation dashboard.
 - Do not overwrite files the user is editing in parallel.
 - Show all proposed code, including revisions, in the conversation and discuss
   it before writing it to files. Obtain explicit approval for the shown code;
   agreement on design decisions alone is not permission to write code.
+  This requirement does not apply to the instrumentation dashboard.
 
 ## Code style
 

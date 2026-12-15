@@ -23,7 +23,10 @@
         let best = null;
         const intervals = [];
         traces.forEach(function (trace) {
-            if (trace.type !== "bar" || trace.meta === "gc_overlay" || trace.visible === false || trace.visible === "legendonly") return;
+            if (trace.type !== "bar" || String(trace.meta).endsWith("_overlay")
+                || trace.visible === false || trace.visible === "legendonly") {
+                return;
+            }
             const width = typeof trace.width === "number" ? trace.width : 0.85;
             for (const i of indicesForRank(trace.y || [], yaxis, y)) {
                 const rank = trace.y[i];
@@ -40,7 +43,11 @@
                     color: trace.marker && trace.marker.color, depth: depth,
                     bytes: data ? Number(data[3]) : 0, items: data ? Number(data[4]) : 0,
                     step: data && data[5], transition: data && data[6], caller: data && data[7],
-                    gc: data && data[8] != null ? Number(data[8]) : null };
+                    gc: data && data[8] != null ? Number(data[8]) : null,
+                    compile: data && data[9] != null ? Number(data[9]) : null,
+                    recompile: data && data[10] != null
+                        ? Number(data[10]) : null
+                };
                 intervals.push(interval);
                 // Subpixel events need a small horizontal target to remain hoverable.
                 const padding = Math.max(0, (6 - Math.abs(x2 - x1)) / 2);
@@ -89,8 +96,14 @@
         const lines = [hit.name, hit.rank];
         if (hit.step != null) lines.push(`Step ${hit.step}`);
         if (hit.transition != null) lines.push(`Transition ${hit.transition}${hit.caller ? ` · ${hit.caller}` : ""}`);
-        lines.push(`Start ${hit.start.toFixed(4)} ms`, `Duration ${hit.duration.toFixed(4)} ms`,
-                   hit.gc == null ? "GC: unavailable" : `GC: ${hit.gc.toFixed(4)} ms`);
+        lines.push(`Start ${hit.start.toFixed(4)} ms`,
+                   `Duration ${hit.duration.toFixed(4)} ms`);
+        for (const [label, value] of [["GC", hit.gc],
+                                      ["Compilation", hit.compile],
+                                      ["Recompilation", hit.recompile]]) {
+            lines.push(value == null ? `${label}: unavailable` :
+                `${label}: ${value.toFixed(4)} ms`);
+        }
         if (hit.path.length > 1) lines.push(`Nesting: ${hit.path.join(" → ")}`);
         if (hit.depth) lines.push(`Visible nesting level ${hit.depth}`);
         if (hit.bytes > 0 || hit.items > 0)

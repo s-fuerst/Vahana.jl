@@ -117,7 +117,11 @@ body { margin: 0; }
 #parameter-controls { background: white; border-radius: 12px; }
 #fixed-panel { border-bottom: 1px solid var(--border); }
 #fixed-panel h3 { margin: 0; }
-#parameter-controls[data-quick="hidden"] { display: none; }
+.dashboard aside nav[data-quick-scroll] {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+}
 #parameter-controls[data-quick] {
     position: fixed;
     top: var(--quick-top);

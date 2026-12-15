@@ -11,6 +11,7 @@ enable_asserts(true)
 
 suppress_warnings(true)
 
+include("garbage_collection.jl")
 include("core.jl")
 
 include("remove_agents.jl")

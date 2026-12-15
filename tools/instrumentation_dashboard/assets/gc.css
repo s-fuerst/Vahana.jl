@@ -1,0 +1,18 @@
+#gc-page .gc-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1.25rem;
+}
+#gc-page .gc-summary {
+    border-collapse: collapse;
+    background: white;
+    width: min(100%, 48rem);
+}
+#gc-page .gc-summary :is(th, td) {
+    border-bottom: 1px solid #d5e2e4;
+    padding: .65rem 1rem;
+    text-align: right;
+}
+#gc-page .gc-summary :is(th, td):first-child { text-align: left; }
+#gc-page h3 { margin-top: 1.5rem; }

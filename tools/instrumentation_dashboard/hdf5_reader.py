@@ -158,6 +158,13 @@ def _int128_from_halves(hi: Any, lo: Any) -> int:
     return (int(hi) << 64) + (int(lo) & ((1 << 64) - 1))
 
 
+COMPILER_FIELDS = ("compile_ns", "recompile_ns")
+OPTIONAL_COUNTERS = (
+    *COMPILER_FIELDS, "allocated_bytes", "gc_pauses", "gc_full_sweeps",
+    "gc_pause_ns",
+)
+
+
 def load_instrumentation_hdf5(filename: str | Path) -> pd.DataFrame:
     """Load a Vahana instrumentation trace directly from HDF5.
 
@@ -224,6 +231,11 @@ def load_instrumentation_hdf5(filename: str | Path) -> pd.DataFrame:
                     "agent_max_ns": int(raw["agent_max_ns"]),
                     "agent_sum_ns": int(raw["agent_sum_ns"]),
                     "agent_sum_sq_ns": _int128_from_halves(hi, lo),
+                    **{
+                        key: int(raw[key])
+                        if key in fields and raw[key] >= 0 else np.nan
+                        for key in OPTIONAL_COUNTERS
+                    },
                     "source_file": str(path),
                 })
 

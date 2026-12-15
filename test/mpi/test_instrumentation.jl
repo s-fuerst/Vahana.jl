@@ -515,7 +515,8 @@ end
     finish_init!(sim_local_init; distribute=false)
     local_init_events = sim_local_init.instrumentation.events
     @test !isempty(local_init_events)
-    @test all(e -> e.context == Vahana.EC_init, local_init_events)
+    @test all(e -> e.context in (Vahana.EC_setup, Vahana.EC_init),
+              local_init_events)
     @test all(e -> e.label != Vahana.EL_distribute, local_init_events)
     @test sim_local_init.instrumentation.current_context == :none
     @test sim_local_init.instrumentation.current_caller === nothing
@@ -540,10 +541,34 @@ end
 
     # All instrumented finish_init! work, including finish_write! before and
     # after distribute!, belongs to the init context.
+    setup_ev = filter(e -> e.context == Vahana.EC_setup, ev)
     init_ev = filter(e -> e.context == Vahana.EC_init, ev)
-    @test length(init_ev) == length(ev)
 
-    # top-level :distribute event
+    @test length(setup_ev) == 1
+    @test only(setup_ev).label == Vahana.EL_model_setup
+    @test length(init_ev) + length(setup_ev) == length(ev)
+
+    for label in (Vahana.EL_init_total,
+                  Vahana.EL_init_prepare,
+                  Vahana.EL_init_finalize)
+        @test count(e -> e.label == label, init_ev) == 1
+    end
+
+    for label in (Vahana.EL_partition_graph,
+                  Vahana.EL_partition_compute,
+                  Vahana.EL_partition_remap)
+        @test count(e -> e.label == label, init_ev) ==
+              (mpi.isroot ? 1 : 0)
+    end
+
+    total = only(filter(e -> e.label == Vahana.EL_init_total,
+                        init_ev))
+
+    @test all(e -> total.start_ns <= e.start_ns &&
+                   e.start_ns + e.dur_ns <=
+                   total.start_ns + total.dur_ns, init_ev)
+
+    # Distribution is nested inside init_total.
     dist = filter(e -> e.label == Vahana.EL_distribute, ev)
     @test length(dist) == 1
     @test dist[1].context == Vahana.EC_init
@@ -612,16 +637,36 @@ end
     @test isempty(sim_init.instrumentation.stack)
 
     # Parallel HDF5 compound-event save/load roundtrip.
+    @test all(e -> e.allocated_bytes >= 0, ev)
+    @test any(e -> e.allocated_bytes > 0, ev)
+    expected_allocations = sort([e.allocated_bytes for e in ev])
+    @test all(e -> e.gc_pauses >= 0, ev)
+    @test all(e -> e.gc_full_sweeps >= 0, ev)
+
+    expected_gc = sort([
+        (e.gc_pauses, e.gc_full_sweeps) for e in ev
+    ])
     expected_events = MPI.Allreduce(length(ev), +, mpi.comm)
     write_instrumentation(sim_init)
     close_h5file!(sim_init)
     loaded = load_instrumentation("InstrumentationRecordMPI")
     @test eltype(loaded) == InstEvent
     @test length(loaded) == expected_events
+    loaded_allocations = sort([
+        e.allocated_bytes for e in loaded if e.rank == mpi.rank
+    ])
+    @test loaded_allocations == expected_allocations
+    loaded_gc = sort([
+        (e.gc_pauses, e.gc_full_sweeps)
+        for e in loaded if e.rank == mpi.rank
+    ])
+
+    @test loaded_gc == expected_gc
     # every rank's events must carry that rank
     @test Set(Int(e.rank) for e in loaded) == Set(0:(mpi.size - 1))
     @test any(e -> e.label == Vahana.EL_distribute, loaded)
-    @test all(e -> e.context == Vahana.EC_init, loaded)
+    @test all(e -> e.context in (Vahana.EC_setup, Vahana.EC_init),
+              loaded)
     @test any(e -> isempty(String(e.caller)), loaded)
     @test any(e -> etype(e) == nameof(Nothing), loaded)
     # no `step` global -> the -1 sentinel survives the roundtrip

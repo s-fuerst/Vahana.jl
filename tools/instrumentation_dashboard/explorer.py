@@ -15,6 +15,8 @@ from event_views import event_timeline
 METRICS = {
     "relative": "Apply / median (×)",
     "duration": "Apply duration (ms)",
+    "compile": "Apply compilation (ms)",
+    "recompile": "Apply recompilation (ms)",
     "phases": "Selected phases (ms)",
     "barriers": "Apply barriers (ms)",
     "send_bytes": "Apply sent (KiB)",
@@ -71,9 +73,9 @@ def explorer_layout():
 
 
 def selected_calls(events, names, ranks, bounds):
-    calls = events.loc[events.label.eq("apply_total"), KEYS + [
-        "step", "caller", "duration_ms", "start_ns", "dur_ns",
-    ]]
+    columns = KEYS + ["step", "caller", "duration_ms", "start_ns", "dur_ns"]
+    columns += [c for c in ("compile_ns", "recompile_ns") if c in events]
+    calls = events.loc[events.label.eq("apply_total"), columns]
     calls = calls[calls.caller.isin(names) & calls["rank"].isin(ranks)]
     if bounds is not None:
         calls = calls[calls.step.between(*bounds)]
@@ -88,6 +90,11 @@ def call_values(calls, events, metric, phases, selected):
         return durations / median.replace(0, np.nan)
     if metric == "duration":
         return durations
+    if metric in ("compile", "recompile"):
+        column = f"{metric}_ns"
+        if column not in calls:
+            return pd.Series(np.nan, index=durations.index)
+        return calls.set_index(KEYS)[column] / 1e6
     if metric == "phases":
         rows = _selected_phase_rows(phases, selected)
         values = rows.groupby(KEYS).duration_ms.sum()
@@ -244,6 +251,12 @@ def register_explorer(app, get_trace, get_phases, parse_range, filtered_view):
                         "rank. Short calls can disappear. Clocks are local.",
                 "phases": "Blank cells have no matching phase data.",
             }.get(metric, "Values are per rank and apply call.")
+            if metric in ("compile", "recompile"):
+                note = ("Apply totals include nested events. Compilation "
+                        "includes recompilation. Blank cells mean unavailable "
+                        "data. Detail hatching shows the selected counter.")
+                if not calls[f"{metric}_ns"].notna().any():
+                    note = "No compiler timings recorded for these calls."
             if metric != "phases":
                 note += " Phase filters apply only to details."
             status = html.Div([
@@ -288,9 +301,10 @@ def register_explorer(app, get_trace, get_phases, parse_range, filtered_view):
         Output("explorer-detail", "figure"),
         Output("explorer-note", "children"),
         *shared, Input("explorer-ranks", "value"),
+        Input("explorer-metric", "value"),
     )
     def detail(page, source, active, first, second, names, selected, steps,
-               ranks):
+               ranks, metric=None):
         if page != "explorer":
             raise PreventUpdate
         path = source_path(source, active, first, second)
@@ -305,7 +319,9 @@ def register_explorer(app, get_trace, get_phases, parse_range, filtered_view):
             if count > 40000:
                 return (message("Narrow the rank or step selection."),
                         f"{count:,} events exceed the 40,000-event limit.")
-            fig = event_timeline(events, apply, Path(path).name)
+            overlay = (metric if metric in ("compile", "recompile")
+                       else "gc_pause")
+            fig = event_timeline(events, apply, Path(path).name, overlay)
             return fig, f"{len(ranks)} selected ranks · {count:,} apply events"
         except Exception as exc:
             return message("No details available"), str(exc)

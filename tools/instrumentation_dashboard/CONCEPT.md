@@ -3,8 +3,9 @@
 ## Goal and navigation
 
 A local Dash application for exploring instrumentation directly from HDF5. The
-left sidebar switches between **Traces**, **Filters**, **Plots**, **Scaling**,
-**Timelines**, **Explorer**, **Events** and **Agents**. The Traces page
+left sidebar switches between **Traces**, **Filters**, **Initialization**,
+**Plots**, **Scaling**, **Timelines**, **Explorer**, **Events** and **Agents**.
+The Traces page
 selects one or two runs for all pages. Active-run state is local to the
 browser, not shared between users.
 
@@ -13,6 +14,35 @@ open while navigating parent and child folders. **Rescan** finds files with
 `/instrumentation/events`. Trace selection and scanning are limited to the
 server filesystem; this is a trusted local development tool, not a public file
 browser. Both selectors may point to the same trace.
+
+## Run comparison
+
+The Traces page compares the selected files independently of plot filters.
+Full run uses all events, Initialization uses setup and init, and Simulation
+uses apply and mapreduce. Each scope counts ranks with recorded events.
+Wall time is the maximum rank-local span including gaps. Barrier share uses
+regular barrier time divided by the sum of those spans. GC share uses the
+sum of measured outermost durations instead, excluding unmeasured gaps.
+Only outermost events contribute inclusive GC, compiler and allocation
+counters. Missing counters invalidate the metric. Allocations are cumulative
+Julia bytes, not retained memory. Recompilation is included in compilation.
+Send time includes complete all-to-all, all-gather and all-reduce calls,
+including waiting and receiving. Sent bytes are recorded buffer volumes,
+not network traffic. Deltas are Trace 2 minus Trace 1; shares use percentage
+points. Relative changes are omitted for a zero baseline.
+
+## MPI shared memory
+
+The Memory page shows bytes allocated and freed per recorded transition for
+MPI shared windows requested by Vahana. This is reserved capacity including
+spare slots, not resident memory or MPI's internal transport buffers. Each
+rank records only its own segment, so shared views do not multiply counts.
+For capacity and peak measurements, keep instrumentation on from before
+initialization through the measured period. The dashboard hides those
+metrics if initialization is missing for any recorded rank or an unmatched
+free is observed. Rank peaks include transient windows; they cannot be
+summed into a simultaneous run-wide peak. The reserved series instead sums
+rank balances at transition boundaries without aligning rank-local clocks.
 
 ## Experiment selection
 
@@ -32,9 +62,11 @@ and matches as many remaining fields as the available files permit. The
 resolved filenames appear below the controls. **No second trace** turns off
 comparison and switches all single-run views back to Trace 1.
 
-On analysis pages, the same parameter controls appear below the sidebar
-navigation if the entire group fits. For manual file selection, changing the
-experiment or comparison parameter, or smaller screens, use **Traces**.
+On analysis pages, the same trace controls appear below the sidebar
+navigation when there is room. The navigation scrolls independently if
+needed. On narrower or shorter windows, the controls stay above the analysis
+in the main pane. To change the directory, experiment, or comparison parameter,
+use **Traces**.
 
 ## Data and performance
 
@@ -58,17 +90,20 @@ persist when switching pages. Plots, timelines, event rows and the agent plot
 are only computed on their respective pages. Each table has a non-selectable
 selected-total row beneath it. The
 transition total sums the displayed per-transition mean and maximum phase times;
-individual maxima may occur in different calls. GC percentages are recomputed
-from underlying events rather than summed.
+individual maxima may occur in different calls. All three tables recompute
+GC, compilation and recompilation shares from the underlying measurements:
+total counter time divided by total rank-local phase duration. Recompilation
+is included in compilation. Missing observations invalidate the corresponding
+share, not the other counters or the duration.
 The rank filter affects the rank-phase and agent plots only; the step comparison
 and transition/phase table metrics still use all ranks. Rank metrics cover the
 selected phases, transitions and steps. For each rank, phase durations are
 summed per call and averaged over recorded calls. The rank summary averages the
-selected rank means; GC share remains weighted by rank-local phase duration.
+selected rank means; all shares remain weighted by rank-local phase duration.
 
 The transition table contains the union of names from the selected traces;
 multiple rows can be selected and **Select all** restores all rows. Timing,
-call count and GC share refer to the selected phase in the active trace; the
+call count and shares refer to the selected phases in the active trace; the
 communication columns are explicitly **whole-apply**, not phase-specific.
 One call's phase duration is the maximum across ranks; mean/max aggregate those
 call values. Mean apply barrier time is the sum of recorded apply-context
@@ -90,6 +125,13 @@ wall-clock duration of an entire step. The transition and phase tables filter
 both plots; the step filter applies to all table metrics and the phase plot,
 but not to the step comparison.
 
+A single control selects compilation (default), recompilation, GC or no
+counter for both plots. Dashed step lines use the same aggregation as duration
+but take the maximum counter independently per call. That rank can differ from
+the longest-running rank. These lines are not additive or an estimate of
+runtime without compilation. Missing measurements leave gaps; a cumulative
+counter stays unknown after the first missing contribution.
+
 The rank phase plot sums the selected individual phases for the active trace.
 Real barriers are excluded. Pre-transition and Post-transition buttons select
 fixed sets of individual phases; unlike the former derived pre/post aggregates,
@@ -98,9 +140,35 @@ overlapping nested phases when interpreting a sum as elapsed time. A selected
 step uses transition names as 45-degree axis labels; otherwise the axis uses
 steps for one transition and transition numbers for multiple transitions. The step
 field accepts `all`, a single step or inclusive ranges such as `5-7`;
-for multiple steps, tick labels include step and transition name. GC is
-hatched. Missing GC fields cannot be distinguished visually from unhatched
-compute in this plot; do not interpret this as measured zero.
+for multiple steps, tick labels include step and transition name. Hatching
+is capped at the bar height. Hover for total duration and all uncapped timing
+counters. Missing counters have no hatching and are marked unavailable.
+
+## Initialization
+
+Only `setup` and `init` contexts are considered. Step numbers and transition
+IDs are not reliable initialization boundaries. The shared rank filter applies;
+selecting all ranks means all available ranks in each trace. Overview and
+breakdown compare both traces. Tables, distribution and details below them
+use the active trace. The recorded span includes gaps between the earliest
+start and latest end on each rank. Only explicit `model_setup` and
+`init_total` events provide measured totals. Each overview time is a separate
+maximum over ranks. Partition work sums graph, compute and remapping on each
+rank first. Volume is the sum of recorded bytes, not physical network traffic.
+
+The breakdown splits model setup, finish initialization and distribution into
+non-overlapping outer phases, retaining a wrapper itself if it has no children.
+The detail timeline shows nested operations and type names. Containment is
+inferred from rank-local timestamps; equal intervals are ambiguous. Solid
+Other intervals are wrapper gaps with no independent GC or compiler counters.
+Blank intervals outside recorded spans are not assigned to a phase. A single
+barrier label covers regular barriers, including legacy names. Diagnostic
+barriers remain distinguishable. Hatching follows the timeline conventions.
+
+Type duration and compiler time come from `sendagents` and `sendedges`.
+Item and byte counts use `agent_init_alltoallv` and `edge_add_alltoallv`
+only. The max/mean ratio is undefined for zero mean received items. An absent
+payload event leaves a gap, not an inferred zero.
 
 ## Strong scaling
 
@@ -153,11 +221,18 @@ the timelines do not share a synchronized clock. The gray `apply_total`
 interval in the detail chart is context, not a selected phase; uncovered time
 is not necessarily idle. Narrower bars show nesting inferred from the visible
 intervals on each rank; identical intervals may be ambiguous. Short events are
-also bars and can be inspected by zooming in. Hatched portions show the
-measured GC duration at the end of each bar as a proportion, not its actual
-timing, which is not recorded. Nested events include their children's GC time;
-do not add their GC durations together. Missing GC measurements are identified
-in tooltips and have no hatch.
+also bars and can be inspected by zooming in. Hatching shows GC (default),
+compilation or recompilation at the right edge, not its actual timing.
+Hatching is capped at the bar width; tooltips show uncapped measurements.
+Missing measurements are identified in tooltips and have no hatch.
+
+Starting with format 9, compiler counters measure process-wide Julia compiler
+activity while the event was open, not necessarily work caused by the event.
+Compilation includes recompilation. Parent events include their children's
+counters. Do not sum nested events or subtract these counters from wall time.
+Explorer's compiler heatmaps use only `apply_total` per rank and call, and
+select the same counter for detail hatching. Missing fields and negative
+sentinels yield gaps, while a measured zero remains zero.
 
 The Events page provides a server-paginated, sortable event table. The shared
 step, transition, phase and rank filters apply to both pages. When every phase
@@ -166,8 +241,8 @@ are included. For a phase subset, selected phase intervals and fully contained
 apply-context events are included, compared only within the same rank and
 transition. Event start and end are shown in milliseconds relative to the
 earliest start among all currently filtered events (not just the current page).
-Clocks are rank-local, so this offset does not synchronize ranks. Duration and
-GC pause are shown in milliseconds; remaining agent nanosecond and 128-bit split
+Clocks are rank-local, so this offset does not synchronize ranks. Duration,
+GC pause and compiler times are in milliseconds. Agent ns and 128-bit split
 fields are displayed as text to preserve integer precision. Thousands are
 grouped with commas; sorting uses the underlying unformatted values.
 

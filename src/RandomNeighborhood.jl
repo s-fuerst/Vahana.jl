@@ -434,7 +434,7 @@ function _node_shared_random_pool(
 
     comm = mpi.shmcomm
     ids, projections = _inst_phase(sim, :random_shared_alloc, T) do
-        _random_shared_buffers(storage, P, total, comm, local_projections)
+        _random_shared_buffers(storage, P, total, comm, local_projections; sim)
     end
 
     # MPIinit.jl guarantees world ranks are contiguous within each node.
@@ -494,11 +494,11 @@ function _node_shared_random_exchange!(
 end
 
 @inline function _random_shared_buffers(
-    ::Nothing, ::Type{P}, total, comm, local_projections,
+    ::Nothing, ::Type{P}, total, comm, local_projections; sim=nothing,
 ) where {P}
-    ids = _allocate_shared_buffer(AgentID, total, comm)
+    ids = _allocate_shared_buffer(AgentID, total, comm; sim)
     projections = if local_projections !== nothing
-        _allocate_shared_buffer(P, total, comm)
+        _allocate_shared_buffer(P, total, comm; sim)
     end
     ids, projections
 end
@@ -517,15 +517,16 @@ function _random_logical_buffer(buffer::SharedBuffer{T}, n) where {T}
 end
 
 function _random_shared_buffers(
-    storage::RetainedRandomStorage{P}, ::Type{P}, total, comm, projections,
+    storage::RetainedRandomStorage{P}, ::Type{P}, total, comm, projections;
+    sim=nothing,
 ) where {P}
     # All ranks already know the same total from Allgather; they necessarily
     # make the same decision. On growth, replace with exact capacity.
     if storage.ids === nothing || length(storage.ids.values) < total
-        _free_retained_storage!(storage)
-        storage.ids = _allocate_shared_buffer(AgentID, total, comm)
+        _free_retained_storage!(storage; sim)
+        storage.ids = _allocate_shared_buffer(AgentID, total, comm; sim)
         if projections !== nothing
-            storage.projections = _allocate_shared_buffer(P, total, comm)
+            storage.projections = _allocate_shared_buffer(P, total, comm; sim)
         end
     end
     ids = _random_logical_buffer(storage.ids, total)
@@ -542,10 +543,10 @@ Discard the active pool while preserving the RNG state. Clear cached
 samples unless kept for inspection. Free transient windows and finish
 reading any retained shared windows.
 """
-function _random_release!(runtime::RandomNeighborhoodRuntime)
+function _random_release!(runtime::RandomNeighborhoodRuntime; sim=nothing)
     prepared = runtime.prepared
     if prepared !== nothing
-        foreach(_free_shared_window, prepared.windows)
+        foreach(win -> _free_shared_window(win; sim), prepared.windows)
         _random_end_retained_read!(runtime.storage)
     end
     runtime.prepared = nothing
@@ -569,18 +570,18 @@ function _random_end_retained_read!(storage::RetainedRandomStorage)
     nothing
 end
 
-function _free_retained_storage!(storage::RetainedRandomStorage)
+function _free_retained_storage!(storage::RetainedRandomStorage; sim=nothing)
     if storage.ids !== nothing
-        _free_shared_window(storage.ids.window)
+        _free_shared_window(storage.ids.window; sim)
         storage.ids = nothing
     end
     if storage.projections !== nothing
-        _free_shared_window(storage.projections.window)
+        _free_shared_window(storage.projections.window; sim)
         storage.projections = nothing
     end
     nothing
 end
-_free_retained_storage!(::Nothing) = nothing
+_free_retained_storage!(::Nothing; sim=nothing) = nothing
 
 # Sampling
 

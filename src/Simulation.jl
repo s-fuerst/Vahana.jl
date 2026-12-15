@@ -161,6 +161,7 @@ function create_model(typeinfos::ModelTypes, name::String)
                   :(h5file::Union{HDF5.File, Nothing}),
                   :(external::Dict{Any, Any}),
                   :(instrumentation::Instrumentation),
+                  :(gc_runtime::GCRuntime),
                   :(geom_neighborhoods::$geomsymbol = $geomsymbol()),
                   :(random_neighborhoods::$randomsymbol = $randomsymbol()),
                   edgefields...,
@@ -220,7 +221,11 @@ end
 num_agenttypes(sim) = length(sim.typeinfos.nodes_types)
 
 """
-    create_simulation(model::Model, [params = nothing, globals = nothing; name = model.name, filename = name, overwrite_file = true, logging = false, debug = false])
+    create_simulation(model::Model, params = nothing, globals = nothing;
+                      name = model.name, filename = name,
+                      overwrite_file = true, logging = false,
+                      debug = false, gc_strategy = :off,
+                      gc_settings = GCSettings())
 
 Creates and return a new simulation object, which stores the complete state 
 of a simulation. 
@@ -260,6 +265,15 @@ As with the hdf5 files, overwrite_file `the` keyword determines
 whether the log files are overwritten or numbered. The numbering is
 set independently from the numbering of the hdf5 files.
 
+The optional `gc_strategy` keyword controls synchronized garbage collection
+across MPI ranks to reduce waiting times caused by independent collections.
+Supported values are `:off` (default), `:full` (synchronize full collections)
+and `:both` (synchronize full and incremental collections).
+
+The optional `gc_settings` keyword accepts a [`GCSettings`](@ref)
+instance to customize the scheduling heuristics. Both keywords have no
+effect in single-rank simulations.
+
 The simulation starts in an uninitialized state. After adding the
 agents and edges for the initial state, it is necessary to call
 [`finish_init!`](@ref) before applying a transition function for the first
@@ -274,7 +288,10 @@ function create_simulation(model::Model,
                            globals::G = nothing;
                            name = model.name,
                            filename = name, overwrite_file = true,
-                           logging = false, debug = false) where {P, G}
+                           logging = false, debug = false,
+                           gc_strategy::Symbol = :off,
+                           gc_settings::GCSettings = GCSettings()
+                           ) where {P, G}
 
     simsymbol = Symbol(model.name)
     
@@ -326,7 +343,8 @@ function create_simulation(model::Model,
         # allows the client to attach arbitrary information, that will
         # be removed in finish_simulation.
         external = Dict{Any, Any}(),
-        instrumentation = Instrumentation()
+        instrumentation = Instrumentation(),
+        gc_runtime = GCRuntime($(QuoteNode(gc_strategy)), $gc_settings)
     )
 
     if !isdefined(Vahana, :init_storage!) || !isdefined(Vahana, :init_field!)
@@ -366,6 +384,9 @@ function create_simulation(model::Model,
     if ! mpi.active
         finalizer(finish_simulation!, sim)
     end
+
+    _inst_set_context!(sim, :setup)
+    _inst_begin!(sim, :model_setup)
 
     sim
 end
@@ -437,20 +458,35 @@ function finish_init!(sim;
                       return_idmapping = false, partition_algo = :Metis, distribute = true)
     @assert ! sim.initialized "You can not call finish_init! twice for the same simulation"
 
+    _inst_finish_setup!(sim)
     _log_info(sim, "<Begin> finish_init!")
 
     _inst_set_context!(sim, :init)
     try
-        _finish_init!(sim; partition, return_idmapping, partition_algo, distribute)
+        _inst_begin!(sim, :init_total)
+
+        result = _finish_init!(sim; partition, return_idmapping,
+                               partition_algo, distribute)
+
+        _inst_end!(sim, :init_total)
+        result
     finally
+        if instrumentation_enabled()
+            empty!(sim.instrumentation.stack)
+        end
         _inst_set_context!(sim, :none)
     end
 end
 
 function _finish_init!(sim; partition, return_idmapping, partition_algo, distribute)
-    sorted_pairs = sort(collect(sim.typeinfos.nodes_type2id), by = x -> x[2])
+    _inst_begin!(sim, :init_prepare)
+
+    sorted_pairs = sort(collect(sim.typeinfos.nodes_type2id),
+                        by = x -> x[2])
     foreach(finish_write!(sim), map(x -> x[1], sorted_pairs))
     foreach(finish_write!(sim), sim.typeinfos.edges_types)
+
+    _inst_end!(sim, :init_prepare)
 
     if distribute
         idmapping = if mpi.size > 1
@@ -458,29 +494,47 @@ function _finish_init!(sim; partition, return_idmapping, partition_algo, distrib
             if length(partition) == 0 && mpi.isroot
                 if partition_algo == :Metis
                     _log_info(sim, ">>> Partitioning the Simulation with Metis")
-                    vsg = _log_time(sim, "create simple graph", true) do 
-                        vahanasimplegraph(sim; show_ignorefrom_warning = false)
+                    _inst_begin!(sim, :partition_graph)
+
+                    vsg = _log_time(sim, "create simple graph", true) do
+                        vahanasimplegraph(sim;
+                            show_ignorefrom_warning = false)
                     end
+
+                    _inst_end!(sim, :partition_graph)
+                    _inst_begin!(sim, :partition_compute)
+
                     part = _log_time(sim, "call Metis.partition", true) do
                         # it's possible to load the graph after the initialization
                         # in this case we have nothing to partition here.
                         if Graphs.nv(vsg) > 0
-                            Metis.partition(vsg, mpi.size; alg = :RECURSIVE)
+                            Metis.partition(vsg, mpi.size;
+                                            alg = :RECURSIVE)
                         end
                     end
+
+                    _inst_end!(sim, :partition_compute)
                     _log_debug(sim, "<Begin> remap ids")
+                    _inst_begin!(sim, :partition_remap)
+
                     for (i, p) in enumerate(part)
                         partition[vsg.g2v[i]] = p
                     end
+
+                    _inst_end!(sim, :partition_remap)
                     _log_debug(sim, "<End> remap ids")
                 elseif partition_algo == :EqualAgentNumbers
                     _log_info(sim, ">>> Partitioning the Simulation / equal number of nodes per type")
                     _log_debug(sim, "<Begin> create equal partitions")
+                    _inst_begin!(sim, :partition_compute)
+
                     for T in sim.typeinfos.nodes_types
                         ids = map(i -> agent_id(sim, AgentNr(i), T),
                                   keys(readstate(sim, T)))
                         _create_equal_partition(partition, ids)
                     end
+
+                    _inst_end!(sim, :partition_compute)
                     _log_debug(sim, "<End> create equal partitions")
                 else
                     @error "the partition_algo given is unknown"
@@ -506,8 +560,12 @@ function _finish_init!(sim; partition, return_idmapping, partition_algo, distrib
                 nothing
             end
         end
+        _inst_begin!(sim, :init_finalize)
+
         foreach(finish_write!(sim), sim.typeinfos.nodes_types)
         foreach(finish_write!(sim), sim.typeinfos.edges_types)
+
+        _inst_end!(sim, :init_finalize)
     end
 
     sim.initialized = true
@@ -544,6 +602,12 @@ function copy_simulation(sim)
     end
 
     copy = deepcopy(sim)
+
+    copy.gc_runtime = GCRuntime(
+        sim.gc_runtime.strategy,
+        sim.gc_runtime.settings
+    )
+    filter!(e -> e.kind != EK_shared_memory, copy.instrumentation.events)
     # we also copied the MPI windows, so the copy points to the same
     # memory as the original. So this needs to be fixed.
     foreach(T -> copy_shm!(copy, T), sim.typeinfos.nodes_types)
@@ -559,18 +623,18 @@ function _free_memory!(sim)
     # All ranks free shared pools in model registration order.
     for name in fieldnames(typeof(sim.random_neighborhoods))
         runtime = getfield(sim.random_neighborhoods, name)
-        _free_retained_storage!(runtime.storage)
+        _free_retained_storage!(runtime.storage; sim)
         runtime.samples = nothing
     end
     for T in sim.typeinfos.nodes_types
         shmstatewin = windows(sim, T).shmstate
         if ! isnothing(shmstatewin)
-            MPI.free(shmstatewin)
+            _mpi_shared_free(sim, shmstatewin)
             windows(sim, T).shmstate = nothing
         end
         shmdiedwin = windows(sim, T).shmdied
         if ! isnothing(shmdiedwin)
-            MPI.free(shmdiedwin)
+            _mpi_shared_free(sim, shmdiedwin)
             windows(sim, T).shmdied = nothing
         end
         field = simfield(sim, T)
@@ -606,6 +670,10 @@ Returns the `globals` of the simulation.
 function finish_simulation!(sim)
     _log_info(sim, "<Begin> finish_simulation!")
 
+    if sim.gc_runtime.strategy != :off
+        gc_enable_auto_full_collection!(GCJuliaAPI(), true)
+    end
+
     if ! MPI.Finalized()
         _free_memory!(sim)
     end
@@ -621,7 +689,7 @@ function finish_simulation!(sim)
     end
 
     if ! MPI.Finalized()
-        MPI.Barrier(MPI.COMM_WORLD)
+        _inst_barrier(sim, MPI.COMM_WORLD)
     end
 
     sim.globals
@@ -811,7 +879,26 @@ function apply!(sim::Simulation,
     
     # instrumentation: set caller/context and open the top-level event
     _inst_set_context!(sim, :apply, func)
+
+    runtime = sim.gc_runtime
+    gc_active = runtime.strategy != :off
+    gc_initial = gc_active && !runtime.initialized
+
+    if gc_initial
+        gc_init!(sim)
+    end
+
     _inst_begin!(sim, :apply_total)
+
+    if gc_active
+        stats = get!(GCTransitionStats, runtime.stats, typeof(func))
+
+        if !gc_initial
+            gc_collect!(sim, stats.prepare, GCPrepare)
+        end
+
+        gc_before = GCSnapshot()
+    end
 
     # must be set to true before prepare_read! (as this calls add_edge!)
     sim.intransition = true
@@ -897,7 +984,15 @@ function apply!(sim::Simulation,
         end
     end
 
-    _inst_barrier(sim, MPI.COMM_WORLD)
+    if gc_active
+        measurement = gc_measurement(gc_before, GCSnapshot())
+        gc_update!(runtime, stats.prepare, measurement)
+
+        gc_collect!(sim, stats.transition, GCTransition)
+        gc_before = GCSnapshot()
+    else
+        _inst_barrier(sim, MPI.COMM_WORLD)
+    end
 
     for (call_idx, C) in enumerate(call)
         with_logger(sim) do
@@ -922,13 +1017,21 @@ function apply!(sim::Simulation,
         _log_debug(sim, "<End> tf_call!")
     end
     
-    _inst_barrier(sim, MPI.COMM_WORLD)
+    if gc_active
+        measurement = gc_measurement(gc_before, GCSnapshot())
+        gc_update!(runtime, stats.transition, measurement)
+
+        gc_collect!(sim, stats.finish, GCFinish)
+        gc_before = GCSnapshot()
+    else
+        _inst_barrier(sim, MPI.COMM_WORLD)
+    end
 
     for runtime in runtimes
         if runtime isa RandomNeighborhoodRuntime
             types = runtime.registration.definition.neighbor_types
             _inst_phase(sim, :finish_random, _random_instrument_type(types)) do
-                _random_release!(runtime)
+                _random_release!(runtime; sim)
             end
         else
             _inst_phase(sim, :finish_spatial) do
@@ -978,6 +1081,11 @@ function apply!(sim::Simulation,
     end
 
     sim.intransition = false
+
+    if gc_active
+        measurement = gc_measurement(gc_before, GCSnapshot())
+        gc_update!(runtime, stats.finish, measurement)
+    end
 
     # close the apply event BEFORE incrementing num_transitions (invariant, see
     # top of apply!): the :apply_total event and all children must carry the

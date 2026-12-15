@@ -11,24 +11,35 @@
         const fields = document.getElementById("fixed-panel");
         const desktop = window.matchMedia("(min-width: 981px)");
 
+        function inline() {
+            delete panel.dataset.quick;
+            delete nav.dataset.quickScroll;
+            nav.style.removeProperty("max-height");
+        }
+
         function position() {
-            if (page.getClientRects().length) {
-                delete panel.dataset.quick;
+            if (page.getClientRects().length || !desktop.matches) {
+                inline();
                 return;
             }
-            if (!desktop.matches || fields.hidden) {
-                panel.dataset.quick = "hidden";
+            if (!panel.dataset.quick) panel.dataset.quick = "measuring";
+            panel.style.setProperty("--quick-width", `${sidebar.clientWidth}px`);
+            const bottom = Math.min(
+                window.innerHeight, sidebar.getBoundingClientRect().bottom,
+            );
+            const available = Math.floor(
+                bottom - nav.getBoundingClientRect().top - panel.offsetHeight,
+            ) - 24;
+            // Leave room for several navigation rows or keep the pickers inline.
+            if (available < 108) {
+                inline();
                 return;
             }
+            nav.style.maxHeight = `${available}px`;
+            nav.dataset.quickScroll = "";
             const top = Math.ceil(nav.getBoundingClientRect().bottom) + 12;
-            if (!panel.dataset.quick || panel.dataset.quick === "hidden") {
-                panel.dataset.quick = "measuring";
-            }
             panel.style.setProperty("--quick-top", `${top}px`);
-            const width = sidebar.clientWidth;
-            panel.style.setProperty("--quick-width", `${width}px`);
-            const fits = top + panel.offsetHeight + 12 <= sidebar.clientHeight;
-            panel.dataset.quick = fits ? "visible" : "measuring";
+            panel.dataset.quick = "visible";
         }
 
         // Dock before paint on navigation. Resize writes must instead wait
