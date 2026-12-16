@@ -57,9 +57,17 @@ end
     )
 end
 
+@testset "GC strategy selection" begin
+    settings = GCSettings()
+    @test Vahana.GCRuntime(:off, settings).strategy === :off
+    expected = Vahana.mpi.size > 1 ? :both : :off
+    @test Vahana.GCRuntime(:both, settings).strategy === expected
+    @test_throws ArgumentError Vahana.GCRuntime(:full, settings)
+end
+
 @testset "GC allocation prediction" begin
     settings = GCSettings()
-    runtime = Vahana.GCRuntime(:full, settings)
+    runtime = Vahana.GCRuntime(:both, settings)
 
     f = x -> x + 1
     g = x -> x + 2
@@ -109,4 +117,28 @@ end
     @test Vahana.gc_predict(runtime, other.prepare) == 500
     @test Vahana.gc_predict(runtime, stats.prepare) ≈ 115.2
     @test length(runtime.stats) == 2
+end
+
+@testset "GC decision inputs" begin
+    runtime = Vahana.GCRuntime(:both, GCSettings())
+    runtime.strategy = :both
+    runtime.heap_after_full = 100
+    runtime.budget = 1100
+    stats = Vahana.GCAllocationStats(1, 100, 100.0, 0.0)
+
+    inputs = Vahana.gc_request(runtime, stats, 200, 0)
+    @test inputs.request == Vahana.GC_NONE
+    @test inputs.predicted == 100
+    @test inputs.current ≈ 0.1
+    @test inputs.projected ≈ 0.2
+    @test Vahana.gc_request(runtime, stats, 200, 200).request ==
+          Vahana.GC_MINOR
+    @test Vahana.gc_request(runtime, stats, 900, 0).request ==
+          Vahana.GC_FULL
+
+    runtime.budget = 100
+    runtime.inefficient_full = true
+    inputs = Vahana.gc_request(runtime, stats, 200, 0)
+    @test inputs.request == Vahana.GC_FALLBACK
+    @test isnan(inputs.current) && isnan(inputs.projected)
 end

@@ -1,7 +1,7 @@
 # Synchronized garbage collection in MPI simulations
 
-This page describes the proposed `GCSettings` API and scheduling policy.
-They are not yet implemented. The defaults are starting points for benchmarks,
+This page describes the `GCSettings` API and scheduling policy.
+The defaults are starting points for benchmarks,
 not recommendations for production runs.
 
 ## Why synchronize garbage collection?
@@ -20,22 +20,22 @@ Measure wall time across all ranks to decide whether synchronization helps.
 
 ## Choosing a strategy
 
-The proposed `gc_strategy` keyword of `create_simulation` selects which
+The `gc_strategy` keyword of `create_simulation` selects which
 collections Vahana schedules:
 
 - `:off` (default) leaves scheduling to Julia. Vahana does not perform an
   initial collection or add a collective decision to each transition.
-- `:full` schedules full collections across ranks. Julia continues to
-  schedule incremental collections independently.
-- `:both` also schedules incremental collections across ranks. Automatic
-  incremental collections remain available as a safety net.
+- `:both` schedules incremental and full collections across ranks. At the
+  end of `finish_init!`, Vahana disables Julia's GC. It enables it only for
+  explicit collections until fallback or `finish_simulation!`. A phase can
+  run out of memory before the next collective decision.
 
 A single-rank run always behaves as `:off`. Use the same strategy and
-settings on all participating ranks. The examples below illustrate the
-planned interface and assume that `model` has already been defined.
+settings on all participating ranks. The examples below assume that
+`model` has already been defined.
 
 ```julia
-sim = create_simulation(model; gc_strategy = :full)
+sim = create_simulation(model; gc_strategy = :both)
 ```
 
 To adjust the heuristics, pass an immutable `GCSettings` instance. Omitted
@@ -44,7 +44,7 @@ earlier and adapt faster to changes in allocation patterns:
 
 ```julia
 settings = GCSettings(projected_pressure = 0.7, smoothing = 0.3)
-sim = create_simulation(model; gc_strategy = :full, gc_settings = settings)
+sim = create_simulation(model; gc_strategy = :both, gc_settings = settings)
 ```
 
 ## Establishing a memory budget
@@ -216,7 +216,7 @@ after the simulation ends.
 
 ## Comparing configurations
 
-Start with matched `:off`, `:full` and `:both` runs. Keep the model, inputs,
+Start with matched `:off` and `:both` runs. Keep the model, inputs,
 partitioning and rank count fixed. Use fresh MPI processes for each run so
 that a previous memory ceiling cannot affect the comparison. Measure startup
 and steady-state wall time separately, and check peak memory use.

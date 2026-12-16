@@ -1,5 +1,7 @@
 export GCSettings
 
+@enum GCInitialCollection::UInt8 GCInitOff GCInitMinor GCInitFull
+
 """
     GCSettings(;
         projected_pressure = 0.8,
@@ -8,7 +10,7 @@ export GCSettings
         inefficient_windows = 2, memory_safety_factor = 0.75,
         smoothing = 0.2,
         deviation_factor = 2.0,
-        minor_budget_factor = 0.25, minor_min_fraction = 0.5
+        minor_budget_factor = 0.1, minor_min_fraction = 0.5
     )
 
 Configure the heuristics used by synchronized garbage collection.
@@ -79,6 +81,7 @@ struct GCSettings
     minor_budget_factor::Float64
     # Minimum fraction of the incremental GC budget already allocated.
     minor_min_fraction::Float64
+    initial_collection::GCInitialCollection
 
     function GCSettings(;
         projected_pressure::Real = 0.8,
@@ -88,8 +91,9 @@ struct GCSettings
         memory_safety_factor::Real = 0.75,
         smoothing::Real = 0.2,
         deviation_factor::Real = 2.0,
-        minor_budget_factor::Real = 0.25,
-        minor_min_fraction::Real = 0.5
+        minor_budget_factor::Real = 0.1,
+        minor_min_fraction::Real = 0.5,
+        initial_collection::Symbol = :full
     )
         projected = Float64(projected_pressure)
         current = Float64(current_pressure)
@@ -131,8 +135,16 @@ struct GCSettings
             throw(ArgumentError("minor_min_fraction must be in [0, 1]"))
         end
 
+        if initial_collection ∉ (:full, :minor, :off)
+            throw(ArgumentError(
+                "initial_collection must be :full, :minor or :off"
+            ))
+        end
+
+        mode = initial_collection === :full ? GCInitFull :
+               initial_collection === :minor ? GCInitMinor : GCInitOff
         new(projected, current, efficiency, inefficient_windows,
-            safety, weight, factor, minor, minimum)
+            safety, weight, factor, minor, minimum, mode)
     end
 end
 
@@ -209,12 +221,12 @@ function gc_enable_auto_full_collection!(
     api::GCJuliaAPI, enabled::Bool
 )
     if api.enable_auto_full_collection != C_NULL
-        ccall(
+        return ccall(
             api.enable_auto_full_collection,
             Cint,
             (Cint,),
             enabled
-        )
+        ) != 0
     end
     nothing
 end
@@ -289,6 +301,8 @@ mutable struct GCRuntime
     window_allocated::Int64
     # Bytes reclaimed during the current observation window.
     window_reclaimed::Int64
+    # Reclamation ratio of the most recently completed nonempty window.
+    last_efficiency::Float64
     # Consecutive windows with insufficient reclamation.
     inefficient_windows::Int64
     # Whether the last scheduled full collection reclaimed little memory.
@@ -298,9 +312,9 @@ mutable struct GCRuntime
 end
 
 function GCRuntime(strategy::Symbol, settings::GCSettings)
-    if strategy ∉ (:off, :full, :both)
+    if strategy ∉ (:off, :both)
         throw(ArgumentError(
-            "gc_strategy must be :off, :full or :both"
+            "gc_strategy must be :off or :both"
         ))
     end
 
@@ -315,6 +329,7 @@ function GCRuntime(strategy::Symbol, settings::GCSettings)
         Dict{DataType, GCTransitionStats}(),
         0,
         0,
+        NaN,
         0,
         false,
         false
@@ -361,10 +376,40 @@ GC strategies.
 """
 function gc_init!(sim)
     runtime = sim.gc_runtime
+    active = runtime.strategy !== :off
+    mode = runtime.settings.initial_collection
     api = GCJuliaAPI()
 
-    _inst_phase(sim, :gc_full) do
-        GC.gc(true)
+    if mode !== GCInitOff
+        full = mode === GCInitFull
+        label = full ? :gc_full : :gc_minor
+
+        _inst_phase(sim, label) do
+            previous_full = full ? nothing :
+                gc_enable_auto_full_collection!(api, false)
+            if !full && isnothing(previous_full)
+                error("Initial minor GC requires Julia's full-sweep control")
+            end
+
+            previous = GC.enable(true)
+            try
+                GC.gc(full)
+            finally
+                GC.enable(previous)
+                if !isnothing(previous_full)
+                    gc_enable_auto_full_collection!(api, previous_full)
+                end
+            end
+        end
+
+        if active
+            GC.enable(false)
+        end
+    end
+
+    if !active
+        runtime.initialized = true
+        return nothing
     end
 
     gc_reset_baseline!(runtime, Base.gc_live_bytes())
@@ -399,10 +444,12 @@ function gc_init!(sim)
         @warn "Julia GC memory limit control unavailable." maxlog=1
     end
 
-    if api.enable_auto_full_collection != C_NULL
-        gc_enable_auto_full_collection!(api, false)
-    elseif mpi.rank == 0 && !config.quiet
-        @warn "Automatic full GC control unavailable." maxlog=1
+    if mode !== GCInitOff
+        if api.enable_auto_full_collection != C_NULL
+            gc_enable_auto_full_collection!(api, false)
+        elseif mpi.rank == 0 && !config.quiet
+            @warn "Automatic full GC control unavailable." maxlog=1
+        end
     end
 
     runtime.initialized = true
@@ -421,6 +468,7 @@ function gc_reset_baseline!(runtime::GCRuntime, heap::Integer)
     runtime.heap_after_full = UInt64(heap)
     runtime.window_allocated = 0
     runtime.window_reclaimed = 0
+    runtime.last_efficiency = NaN
     runtime.inefficient_windows = 0
 
     nothing
@@ -474,6 +522,7 @@ function gc_update_efficiency!(runtime::GCRuntime, measurement)
             if runtime.window_allocated > 0
                 efficiency = runtime.window_reclaimed /
                              runtime.window_allocated
+                runtime.last_efficiency = efficiency
 
                 if efficiency < runtime.settings.min_efficiency
                     runtime.inefficient_windows += 1
@@ -504,7 +553,7 @@ Full collections depend on current and projected memory pressure and
 incremental collection efficiency. Minor collections depend on allocations
 since the last collection and predicted allocation demand.
 
-Return `GC_NONE`, `GC_MINOR`, `GC_FULL` or `GC_FALLBACK`.
+Return the request code and the forecast and pressures used to decide it.
 """
 function gc_request(
     runtime::GCRuntime,
@@ -516,6 +565,8 @@ function gc_request(
     growth = heap - Int64(runtime.heap_after_full)
 
     request = GC_NONE
+    predicted = 0.0
+    current = projected = NaN
 
     if runtime.budget <= runtime.heap_after_full
         if runtime.inefficient_full
@@ -551,7 +602,7 @@ function gc_request(
         end
     end
 
-    request
+    (; request, predicted, current, projected)
 end
 
 # Instrumentation markers for GC decision points.
@@ -584,7 +635,8 @@ function gc_collect!(
         allocated = Int64(0)
     end
 
-    request = gc_request(runtime, stats, heap, allocated)
+    inputs = gc_request(runtime, stats, heap, allocated)
+    request = inputs.request
 
     if request == GC_FALLBACK
         label = :gc_allreduce_fallback
@@ -603,7 +655,35 @@ function gc_collect!(
         MPI.Allreduce(request, MPI.BOR, MPI.COMM_WORLD)
     end
 
+    if gc_decisions_enabled()
+        inst = sim.instrumentation
+        event = last(inst.events)
+        phase_id = phase === GCPrepare ? 1 : phase === GCTransition ? 2 : 3
+        push!(inst.gc_decisions, InstGCDecision((
+            rank = event.rank,
+            step = event.step,
+            transition_nr = event.transition_nr,
+            phase = phase_id,
+            local_request = request,
+            global_decision = decision,
+            heap_bytes = heap,
+            baseline_bytes = runtime.heap_after_full,
+            budget_bytes = runtime.budget,
+            predicted_bytes = inputs.predicted,
+            prediction_samples = stats.count,
+            allocated_since_gc_bytes = runtime.strategy === :both ?
+                allocated : -1,
+            current_pressure = inputs.current,
+            projected_pressure = inputs.projected,
+            last_efficiency = runtime.last_efficiency,
+            inefficient_windows = runtime.inefficient_windows,
+            inefficient_full = runtime.inefficient_full,
+            fallback_active = runtime.fallback
+        )))
+    end
+
     if !runtime.fallback && decision & GC_FALLBACK != 0
+        GC.enable(true)
         gc_enable_auto_full_collection!(GCJuliaAPI(), true)
         runtime.fallback = true
 
@@ -620,7 +700,12 @@ function gc_collect!(
         before = Base.gc_live_bytes()
 
         _inst_phase(sim, :gc_full, phase) do
-            GC.gc(true)
+            GC.enable(true)
+            try
+                GC.gc(true)
+            finally
+                GC.enable(runtime.fallback)
+            end
         end
 
         after = Base.gc_live_bytes()
@@ -640,7 +725,15 @@ function gc_collect!(
         before = GCSnapshot()
 
         _inst_phase(sim, :gc_minor, phase) do
-            GC.gc(false)
+            if !runtime.fallback
+                gc_enable_auto_full_collection!(GCJuliaAPI(), false)
+            end
+            GC.enable(true)
+            try
+                GC.gc(false)
+            finally
+                GC.enable(runtime.fallback)
+            end
         end
 
         measurement = gc_measurement(before, GCSnapshot())

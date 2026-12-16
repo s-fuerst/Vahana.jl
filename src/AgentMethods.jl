@@ -26,7 +26,11 @@ function _publish_agent_window!(
             if oldwin !== nothing
                 _mpi_shared_free(sim, oldwin)
             end
-            reserved = resize_here ? n + cld(n, 20) : capacity
+            reserved = if resize_here
+                n + ceil(Int, n * sim.agent_storage_reserve)
+            else
+                capacity
+            end
             newwin, local_segment = _mpi_shared_alloc(
                 sim, Array{T}, T, reserved, mpi.shmcomm,
             )

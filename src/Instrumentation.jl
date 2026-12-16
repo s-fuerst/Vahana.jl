@@ -385,8 +385,21 @@ const InstStackEntry = Tuple{
     NTuple{2, UInt64}
 }
 
+const InstGCDecision = @NamedTuple{
+    rank::Int32, step::Int64, transition_nr::Int64, phase::Int32,
+    local_request::Int32, global_decision::Int32,
+    heap_bytes::Int64, baseline_bytes::UInt64, budget_bytes::UInt64,
+    predicted_bytes::Float64, prediction_samples::Int64,
+    allocated_since_gc_bytes::Int64,
+    current_pressure::Float64, projected_pressure::Float64,
+    last_efficiency::Float64, inefficient_windows::Int64,
+    inefficient_full::Bool, fallback_active::Bool
+}
+
 mutable struct Instrumentation
     events::Vector{InstEvent}
+    # Rank-local observations, one per synchronized GC decision.
+    gc_decisions::Vector{InstGCDecision}
     # copied into the events at _inst_end!; after apply! -> nothing
     current_caller::Union{Nothing, Symbol}   
     # event context (default :none)
@@ -397,7 +410,7 @@ mutable struct Instrumentation
     stack::Vector{InstStackEntry}
 
     function Instrumentation()
-        new(InstEvent[], nothing, :none,
+        new(InstEvent[], InstGCDecision[], nothing, :none,
             Dict{Any, Symbol}(), InstStackEntry[])
     end
 end
@@ -406,11 +419,13 @@ end
 # this gets changed
 instrumentation_enabled() = false
 diagnostics_enabled() = false
+gc_decisions_enabled() = false
 
 const _inst_compile_timing_active = Ref(false)
 
 """
-    enable_instrumentation(enable::Bool, diagnostic::Bool = false)
+    enable_instrumentation(enable::Bool, diagnostic::Bool = false;
+                           gc_decisions::Bool = false)
 
 Module-level switch (analogous to [`enable_asserts`](@ref)) that turns all
 instrumentation hooks into no-ops, without touching individual simulations.
@@ -432,8 +447,14 @@ waiting time. These measurements add overhead and perturb timings; use them
 for diagnosis, not performance benchmarks. Diagnostics are only recorded
 when instrumentation is enabled as well. In MPI runs, call this function on
 every rank with the same arguments before the measured operation.
+
+Set `gc_decisions = true` to record per-rank GC decision inputs in
+`/instrumentation/gc_decisions`. Keep it enabled through
+`write_instrumentation`. Regular events are unaffected.
 """
-function enable_instrumentation(enable::Bool, diagnostic::Bool = false)
+function enable_instrumentation(
+    enable::Bool, diagnostic::Bool = false; gc_decisions::Bool = false
+)
     @assert enable || !diagnostic "diagnostics require instrumentation to be enabled"
     if enable
         create_enum_converter()
@@ -447,6 +468,7 @@ function enable_instrumentation(enable::Bool, diagnostic::Bool = false)
         _inst_compile_timing_active[] = enable
     end
     @eval diagnostics_enabled() = $(enable && diagnostic)
+    @eval gc_decisions_enabled() = $(enable && gc_decisions)
     nothing
 end
 
@@ -793,7 +815,7 @@ end
 # Version of the /instrumentation metadata schema (enum-name attributes and
 # format_version). Bump when the /instrumentation layout or the
 # enum-to-integer mapping changes.
-const INST_FORMAT_VERSION = 14
+const INST_FORMAT_VERSION = 15
 
 """Enum member names without their declaration prefix (`EL_`, `EC_`, `EK_`),
 in declaration order"""
@@ -828,6 +850,15 @@ The `/instrumentation/` group additionally stores metadata attributes:
 enum-name tables `event_labels`, `contexts`, and `kinds` (0-indexed string
 arrays). External readers should use these tables instead of a hardcoded
 enum list; `format_version` identifies the metadata schema.
+
+When synchronized GC decisions are recorded, `/instrumentation/gc_decisions`
+stores one row per rank and check. Join it to an allreduce event by `rank`,
+`transition_nr` and phase. The dataset attributes store phase names (indexed
+from 1) and the configured GC thresholds. Requests use the bit values
+0 (none), 1 (minor), 2 (full) and 4 (fallback); `global_decision` is their
+bitwise OR across ranks. Pressure is NaN without positive heap capacity.
+Efficiency is NaN until a nonempty window has completed since the last full
+collection. `allocated_since_gc_bytes` is -1 when not used by the strategy.
 
 The event stream is **not** cleared after saving. A second call to
 `write_instrumentation` on the same file will error because the
@@ -881,23 +912,47 @@ function write_instrumentation(sim::Simulation)
     attrs(gid)["kinds"] = _inst_enum_names(EventKind, "EK_")
 
     # --- write one partitioned HDF5 compound dataset ---
-    _inst_write_events(gid, "events", sum_n, events, start_idx, last_idx)
+    _inst_write_rows(gid, "events", sum_n, events, start_idx, last_idx)
+    if gc_decisions_enabled()
+        _inst_write_gc_decisions(gid, sim)
+    end
 
     flush(fid)
     nothing
 end
 
 
-"""Write a partition of the isbits events to a compound dataset."""
-function _inst_write_events(gid, name, sum_n, events, start_idx, last_idx)
+"""Write a rank's partition of an isbits compound dataset."""
+function _inst_write_rows(gid, name, sum_n, rows, start_idx, last_idx)
+    T = eltype(rows)
     if sum_n == 0
-        dt = HDF5.Datatype(HDF5.hdf5_type_id(InstEvent))
+        dt = HDF5.Datatype(HDF5.hdf5_type_id(T))
         create_dataset(gid, name, dt, dataspace((0,)); mpio_mode()...)
-        return nothing
+    else
+        dset = new_dset(gid, name, T, sum_n, rows)
+        if !isempty(rows)
+            dset[start_idx:last_idx] = rows
+        end
     end
-    dset = new_dset(gid, name, InstEvent, sum_n, events)
-    if !isempty(events)
-        dset[start_idx:last_idx] = events
+    nothing
+end
+
+function _inst_write_gc_decisions(gid, sim)
+    rows = sim.instrumentation.gc_decisions
+    counts, displace = calc_displace(Int64(length(rows)))
+    total = sum(counts)
+    if total > 0
+        start = displace[mpi.rank + 1] + 1
+        stop = start + length(rows) - 1
+        _inst_write_rows(gid, "gc_decisions", total, rows, start, stop)
+
+        metadata = attrs(gid["gc_decisions"])
+        metadata["phases"] = ["GCPrepare", "GCTransition", "GCFinish"]
+        settings = sim.gc_runtime.settings
+        for field in fieldnames(typeof(settings))
+            value = getfield(settings, field)
+            metadata[String(field)] = value isa Enum ? Int(value) : value
+        end
     end
     nothing
 end

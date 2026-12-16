@@ -162,6 +162,7 @@ function create_model(typeinfos::ModelTypes, name::String)
                   :(external::Dict{Any, Any}),
                   :(instrumentation::Instrumentation),
                   :(gc_runtime::GCRuntime),
+                  :(agent_storage_reserve::Float64),
                   :(geom_neighborhoods::$geomsymbol = $geomsymbol()),
                   :(random_neighborhoods::$randomsymbol = $randomsymbol()),
                   edgefields...,
@@ -225,7 +226,8 @@ num_agenttypes(sim) = length(sim.typeinfos.nodes_types)
                       name = model.name, filename = name,
                       overwrite_file = true, logging = false,
                       debug = false, gc_strategy = :off,
-                      gc_settings = GCSettings())
+                      gc_settings = GCSettings(),
+                      agent_storage_reserve = 0.25)
 
 Creates and return a new simulation object, which stores the complete state 
 of a simulation. 
@@ -267,12 +269,24 @@ set independently from the numbering of the hdf5 files.
 
 The optional `gc_strategy` keyword controls synchronized garbage collection
 across MPI ranks to reduce waiting times caused by independent collections.
-Supported values are `:off` (default), `:full` (synchronize full collections)
-and `:both` (synchronize full and incremental collections).
+Supported values are `:off` (default) and `:both` (synchronize incremental
+and full collections). With `:both`, Vahana disables Julia's GC after its
+first explicit collection, until fallback or `finish_simulation!`.
+`gc_settings.initial_collection` selects the optional collection at the
+first `apply!`, independently of the strategy and rank count.
 
 The optional `gc_settings` keyword accepts a [`GCSettings`](@ref)
 instance to customize the scheduling heuristics. Both keywords have no
 effect in single-rank simulations.
+
+`agent_storage_reserve` controls how much extra capacity Vahana
+reserves when resizing agent storage. The default is `0.25` (25%).
+The fraction must be in `[0, 1]`; `0` reserves no extra slots.
+A larger reserve uses more memory but can reduce how often the storage
+needs to be resized. This setting is especially useful in parallel
+simulations: when one rank needs more capacity, all ranks on the same
+node participate in resizing, so adding ranks does not make that work
+proportionally faster.
 
 The simulation starts in an uninitialized state. After adding the
 agents and edges for the initial state, it is necessary to call
@@ -290,8 +304,16 @@ function create_simulation(model::Model,
                            filename = name, overwrite_file = true,
                            logging = false, debug = false,
                            gc_strategy::Symbol = :off,
-                           gc_settings::GCSettings = GCSettings()
+                           gc_settings::GCSettings = GCSettings(),
+                           agent_storage_reserve::Real = 0.25
                            ) where {P, G}
+
+    growth = Float64(agent_storage_reserve)
+    if !(0 <= growth <= 1)
+        throw(ArgumentError(
+            "agent_storage_reserve must be in [0, 1]"
+        ))
+    end
 
     simsymbol = Symbol(model.name)
     
@@ -344,7 +366,8 @@ function create_simulation(model::Model,
         # be removed in finish_simulation.
         external = Dict{Any, Any}(),
         instrumentation = Instrumentation(),
-        gc_runtime = GCRuntime($(QuoteNode(gc_strategy)), $gc_settings)
+        gc_runtime = GCRuntime($(QuoteNode(gc_strategy)), $gc_settings),
+        agent_storage_reserve = $growth
     )
 
     if !isdefined(Vahana, :init_storage!) || !isdefined(Vahana, :init_field!)
@@ -671,6 +694,7 @@ function finish_simulation!(sim)
     _log_info(sim, "<Begin> finish_simulation!")
 
     if sim.gc_runtime.strategy != :off
+        GC.enable(true)
         gc_enable_auto_full_collection!(GCJuliaAPI(), true)
     end
 
@@ -882,7 +906,7 @@ function apply!(sim::Simulation,
 
     runtime = sim.gc_runtime
     gc_active = runtime.strategy != :off
-    gc_initial = gc_active && !runtime.initialized
+    gc_initial = !runtime.initialized
 
     if gc_initial
         gc_init!(sim)
