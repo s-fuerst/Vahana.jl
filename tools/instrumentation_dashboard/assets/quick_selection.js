@@ -5,11 +5,13 @@
         const page = document.getElementById("traces-page");
         const panel = document.getElementById("parameter-controls");
         const nav = document.querySelector(".dashboard aside nav");
-        if (!page || !panel || !nav) return;
+        const fields = document.getElementById("fixed-panel");
+        if (!page || !panel || !nav || !fields) return;
         mount.disconnect();
         const sidebar = nav.parentElement;
-        const fields = document.getElementById("fixed-panel");
-        const desktop = window.matchMedia("(min-width: 981px)");
+        const desktop = window.matchMedia(
+            "(min-width: 981px) and (min-height: 360px)",
+        );
 
         function inline() {
             delete panel.dataset.quick;
@@ -30,12 +32,8 @@
             const available = Math.floor(
                 bottom - nav.getBoundingClientRect().top - panel.offsetHeight,
             ) - 24;
-            // Leave room for several navigation rows or keep the pickers inline.
-            if (available < 108) {
-                inline();
-                return;
-            }
-            nav.style.maxHeight = `${available}px`;
+            // The dock is height-limited; navigation scrolls above it.
+            nav.style.maxHeight = `${Math.max(0, available)}px`;
             nav.dataset.quickScroll = "";
             const top = Math.ceil(nav.getBoundingClientRect().bottom) + 12;
             panel.style.setProperty("--quick-top", `${top}px`);

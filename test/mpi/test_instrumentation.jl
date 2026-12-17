@@ -41,6 +41,7 @@ end
     # 1) off state: collective apply! records nothing on any rank
     apply!(sim, (s, id, sim) -> A1(s.x + 1), A1, [A1, E1], [A1, E1])
     @test isempty(sim.instrumentation.events)
+    @test isempty(sim.instrumentation.memory_samples)
 
     # 2) collective toggle on: every rank records its own events
     enable_instrumentation(true)
@@ -758,6 +759,25 @@ end
     @test length(loaded) == n_loaded
     @test Set(Int(e.step) for e in loaded) == Set((0, 42))
     @test any(e -> e.step == 42 && e.label == Vahana.EL_apply_total, loaded)
+
+    files = unique(Vahana.open_h5file(nothing, "InstrumentationStepMPI"))
+    samples = try
+        mapreduce(vcat, files) do file
+            read(file["instrumentation/apply_memory"])
+        end
+    finally
+        foreach(close, files)
+    end
+
+    @test length(samples) == 2 * mpi.size
+    @test all(s -> s.heap_bytes > 0, samples)
+    @test Set((s.rank, s.transition_nr, s.step) for s in samples) ==
+          Set((e.rank, e.transition_nr, e.step) for e in loaded
+              if e.label == Vahana.EL_apply_total)
+    node_samples = [(s.node, s.transition_nr) for s in samples
+                    if s.node_available_bytes >= 0]
+    @test sort(node_samples) ==
+          sort(unique((s.node, s.transition_nr) for s in samples))
 
     enable_instrumentation(false)
     finish_simulation!(sim_s)

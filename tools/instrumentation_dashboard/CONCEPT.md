@@ -62,11 +62,12 @@ and matches as many remaining fields as the available files permit. The
 resolved filenames appear below the controls. **No second trace** turns off
 comparison and switches all single-run views back to Trace 1.
 
-On analysis pages, the same trace controls appear below the sidebar
-navigation when there is room. The navigation scrolls independently if
-needed. On narrower or shorter windows, the controls stay above the analysis
-in the main pane. To change the directory, experiment, or comparison parameter,
-use **Traces**.
+On analysis pages, the same trace controls dock below the sidebar navigation
+on desktop viewports (at least 981 by 360 CSS pixels). Navigation and a long
+list of shared parameters scroll independently, leaving the trace pickers
+visible. On narrower or very short viewports, the controls stay above the
+analysis in the main pane. To change the directory, experiment, or comparison
+parameter, use **Traces**.
 
 ## Data and performance
 
@@ -87,24 +88,34 @@ The Filters page holds transition, phase and rank selection tables and the
 step filter; the Plots page holds both plots and the first plot's duration mode.
 All phases start selected. Controls remain mounted while hidden so selections
 persist when switching pages. Plots, timelines, event rows and the agent plot
-are only computed on their respective pages. Each table has a non-selectable
-selected-total row beneath it. The
-transition total sums the displayed per-transition mean and maximum phase times;
-individual maxima may occur in different calls. All three tables recompute
+are only computed on their respective pages. With two traces, **Table values**
+switches all three tables and their selected totals from **Active trace** to **Δ**
+or **Δ %** without changing row IDs or filters. Comparisons subtract Trace 1
+from Trace 2, regardless of the active trace, matching by phase, transition
+name or numeric rank ID. Unmatched rows and missing measurements have no delta.
+Shares use percentage points in **Δ** only; a zero baseline has no **Δ %**.
+Totals compare separately aggregated values for the same selection; the traces
+can have different numbers of measured ranks or calls. Deltas are computed
+before rounding.
+
+Each table has a non-selectable selected-total row beneath it. The transition
+total sums per-transition mean and maximum phase times; individual maxima may
+occur in different calls. All three tables recompute
 GC, compilation and recompilation shares from the underlying measurements:
 total counter time divided by total rank-local phase duration. Recompilation
 is included in compilation. Missing observations invalidate the corresponding
 share, not the other counters or the duration.
 The rank filter affects the rank-phase and agent plots only; the step comparison
 and transition/phase table metrics still use all ranks. Rank metrics cover the
-selected phases, transitions and steps. For each rank, phase durations are
-summed per call and averaged over recorded calls. The rank summary averages the
+selected phases, transitions and steps. The rank list remains that of the
+active trace. For each rank, phase durations are summed per call and averaged
+over recorded calls. The rank summary averages the
 selected rank means; all shares remain weighted by rank-local phase duration.
 
 The transition table contains the union of names from the selected traces;
 multiple rows can be selected and **Select all** restores all rows. Timing,
-call count and shares refer to the selected phases in the active trace; the
-communication columns are explicitly **whole-apply**, not phase-specific.
+call count and shares refer to the selected phases; the communication columns
+are explicitly **whole-apply**, not phase-specific.
 One call's phase duration is the maximum across ranks; mean/max aggregate those
 call values. Mean apply barrier time is the sum of recorded apply-context
 barrier event durations per call and rank, averaged over calls and ranks; it

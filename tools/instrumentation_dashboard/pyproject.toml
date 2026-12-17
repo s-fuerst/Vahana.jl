@@ -9,3 +9,6 @@ dependencies = [
     "numpy>=2.0",
     "pandas>=2.2",
 ]
+
+[dependency-groups]
+browser = ["playwright>=1.51"]

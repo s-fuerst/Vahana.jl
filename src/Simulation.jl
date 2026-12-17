@@ -271,10 +271,13 @@ The optional `gc_strategy` keyword controls synchronized garbage collection
 across MPI ranks to reduce waiting times caused by independent collections.
 Supported values are `:off` (default), `:both` (Vahana's scheduling
 heuristics), and `:julia` (Julia's own GC policy at MPI checkpoints).
-The `:julia` strategy requires one Julia thread per rank. At each checkpoint,
-if any rank has recorded deferred GC allocations, all ranks collect in
-Julia's automatic mode. Julia chooses the sweep type independently per rank.
-This strategy does not set a heap budget or predict future allocations.
+The `:julia` strategy requires one Julia thread per rank and runtime
+support for controlling automatic full sweeps. If any rank has recorded
+deferred GC allocations, all ranks collect in Julia's automatic mode with
+full sweeps disabled. If a rank's heap remains above 80% of Julia's
+configured memory ceiling after that collection, and has grown since the
+last full sweep, all ranks run a full sweep. This strategy does not
+predict future allocations.
 With `:both`, Vahana disables Julia's GC after its first explicit collection,
 until fallback or `finish_simulation!`.
 `gc_settings.initial_collection` selects the optional collection at the
@@ -699,9 +702,7 @@ Returns the `globals` of the simulation.
 function finish_simulation!(sim)
     _log_info(sim, "<Begin> finish_simulation!")
 
-    if sim.gc_runtime.strategy === :julia
-        GC.enable(true)
-    elseif sim.gc_runtime.strategy != :off
+    if sim.gc_runtime.strategy != :off
         GC.enable(true)
         gc_enable_auto_full_collection!(GCJuliaAPI(), true)
     end
@@ -1136,6 +1137,7 @@ function apply!(sim::Simulation,
     # top of apply!): the :apply_total event and all children must carry the
     # 0-based transition number of this apply!
     _inst_end!(sim, :apply_total)
+    _inst_apply_memory!(sim)
     _inst_set_context!(sim, :none)
     
     # must be incremented after the transition, so that read only

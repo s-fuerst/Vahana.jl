@@ -12,6 +12,7 @@ PHASES = {"GCPrepare": "Prepare", "GCTransition": "Transition",
 REQUESTS = {"gc_allreduce_none": 0, "gc_allreduce_minor": 1,
             "gc_allreduce_full": 2, "gc_allreduce_fallback": 3}
 COLLECTIONS = {"gc_minor": 1, "gc_full": 2}
+SCHEDULED = (*COLLECTIONS, "gc_julia")
 NAMES = ("None", "Minor", "Full", "Fallback")
 COLORS = ("#e2ebef", "#e5a323", "#c33e50", "#7054ba")
 COUNTERS = ["gc_pauses", "gc_full_sweeps"]
@@ -26,26 +27,49 @@ def gc_decisions(events, ranks):
         return pd.DataFrame(), pd.Series(dtype=float)
     votes = votes.copy()
     votes["request"] = votes.label.map(REQUESTS)
-    if votes.duplicated(POINT + ["rank"]).any():
+    julia_runs = events.loc[events.label.eq("gc_julia")]
+    julia_points = pd.MultiIndex.from_frame(julia_runs[POINT])
+    julia_vote = pd.MultiIndex.from_frame(votes[POINT]).isin(julia_points)
+    if votes.loc[~julia_vote].duplicated(POINT + ["rank"]).any():
         raise ValueError("Duplicate GC requests for the same rank and phase.")
-    matrix = votes.pivot(index=POINT, columns="rank", values="request")
+    matrix = votes.groupby(POINT + ["rank"])["request"].max().unstack("rank")
     matrix = matrix.reindex(columns=ranks).sort_index(
         key=lambda s: s.map({p: i for i, p in enumerate(PHASES)})
         if s.name == "type" else s)
 
     # The initial full GC has no phase marker and no preceding vote.
-    runs = events.loc[events.label.isin(COLLECTIONS) & events.type.isin(PHASES)]
+    runs = events.loc[events.label.isin(SCHEDULED) & events.type.isin(PHASES)]
     counts = runs.groupby(POINT).size().reindex(matrix.index, fill_value=0)
-    actual = runs.label.map(COLLECTIONS).groupby(
+    actual = runs.label.map({**COLLECTIONS, "gc_julia": 1}).groupby(
         [runs.transition_nr, runs.type]).max().reindex(matrix.index)
     complete = matrix.notna().all(axis=1)
     actual = actual.mask(complete & counts.eq(0), 0)
     # A fallback is a mode change, not a higher-priority collection.
     expected = matrix.replace(3, 0).max(axis=1)
+    is_julia = matrix.index.isin(julia_points)
+
+    def all_ranks(rows):
+        grouped = rows.groupby(POINT)["rank"]
+        return (grouped.size().reindex(matrix.index, fill_value=0)
+                .eq(len(ranks)) & grouped.nunique()
+                .reindex(matrix.index, fill_value=0).eq(len(ranks)))
+
     for code, label in enumerate(("gc_minor", "gc_full"), start=1):
-        unique = runs.loc[runs.label.eq(label)].groupby(POINT)["rank"].nunique()
-        valid = unique.reindex(matrix.index, fill_value=0).eq(len(ranks))
-        complete &= ~actual.eq(code) | (valid & counts.eq(len(ranks)))
+        valid = all_ranks(runs.loc[runs.label.eq(label)])
+        complete &= is_julia | ~actual.eq(code) | (valid & counts.eq(len(ranks)))
+
+    if is_julia.any():
+        ballots = votes.loc[julia_vote].groupby(POINT + ["rank"]).size()
+        two_votes = (ballots.unstack("rank").reindex(
+            index=matrix.index, columns=ranks).eq(2).all(axis=1))
+        minor_requested = pd.MultiIndex.from_frame(
+            votes.loc[votes.request.eq(1), POINT])
+        julia_valid = (two_votes & matrix.index.isin(minor_requested) &
+                       ~matrix.eq(3).any(axis=1) & all_ranks(julia_runs) &
+                       counts.eq(len(ranks) * (1 + actual.eq(2))))
+        julia_valid &= ~actual.eq(2) | all_ranks(runs.loc[runs.label.eq(
+            "gc_full")])
+        complete &= ~is_julia | julia_valid
     return matrix, actual.where(complete & actual.eq(expected))
 
 
@@ -61,7 +85,7 @@ def outside_collections(events):
         raise ValueError("Duplicate apply_total for the same rank and call.")
     calls["end"] = calls.start_ns + calls.dur_ns
     calls = calls.set_index(CALL)
-    runs = events.loc[events.label.isin(COLLECTIONS), columns].join(
+    runs = events.loc[events.label.isin(SCHEDULED), columns].join(
         calls[["start_ns", "end"]], on=CALL, rsuffix="_apply", how="inner")
     nested = runs.loc[(runs.start_ns >= runs.start_ns_apply) &
                       (runs.start_ns + runs.dur_ns <= runs.end)]
@@ -139,7 +163,7 @@ def gc_layout():
 def gc_view(events, phase, show_idle, page, bounds):
     expected = range(events.attrs.get("mpi_size", 0))
     ranks = sorted(set(events["rank"].unique()) | set(expected))
-    keep = events.label.isin(["apply_total", *REQUESTS, *COLLECTIONS])
+    keep = events.label.isin(["apply_total", *REQUESTS, *SCHEDULED])
     if bounds is not None:
         calls = events.loc[events.label.eq("apply_total") &
                            events.step.between(*bounds), "transition_nr"]
@@ -148,10 +172,26 @@ def gc_view(events, phase, show_idle, page, bounds):
     if scoped.empty:
         return [html.P("No GC or apply events in this step range.")]
     matrix, actual = gc_decisions(scoped, ranks)
+    julia_runs = scoped.loc[scoped.label.eq("gc_julia")]
     parts = []
+    if not julia_runs.empty:
+        if phase in PHASES:
+            julia_runs = julia_runs.loc[julia_runs.type.eq(phase)]
+        boundaries = len(julia_runs[POINT].drop_duplicates())
+        julia_points = pd.MultiIndex.from_frame(julia_runs[POINT])
+        vote_note = ("Full takes precedence over Minor in the request view."
+                     if matrix.index.isin(julia_points).any() else
+                     "No local requests were recorded for these checkpoints.")
+        parts.extend([
+            html.H3("Julia GC checkpoints"),
+            html.P(f"{boundaries:,} checkpoints with collections · "
+                   f"{len(julia_runs):,} rank-local collection events. "
+                   f"{vote_note}"),
+        ])
     if matrix.empty:
-        parts.append(html.P("No synchronized GC requests recorded. This trace "
-                            "may predate request logging or use :off."))
+        if not scoped.label.eq("gc_julia").any():
+            parts.append(html.P("No synchronized GC requests or Julia GC "
+                                "collections recorded in this step range."))
     else:
         if phase in PHASES:
             matrix = matrix.loc[matrix.index.get_level_values("type") == phase]
@@ -206,8 +246,8 @@ def gc_view(events, phase, show_idle, page, bounds):
         fig.update_layout(template="plotly_white", barmode="group",
                           xaxis_title="MPI rank", yaxis_title="Count")
         parts.extend([
-            html.P("Counts inside apply_total minus nested gc_full and "
-                   "gc_minor events. These can include explicit model calls. "
+            html.P("Counts inside apply_total minus nested scheduled GC "
+                   "events. These can include explicit model calls. "
                    "Pauses and full sweeps are not additive. "
                    f"Incomplete ranks: {outside.isna().any(axis=1).sum()}."),
             dcc.Graph(figure=fig),

@@ -78,6 +78,18 @@ def display(value, unit, signed=False):
     return f'{sign}{value:.4g} {unit}'
 
 
+def change_value(first, second, *, relative=False, share=False):
+    """Use Trace 1 as the baseline; shares have no relative delta."""
+    result = None
+    if not (pd.isna(first) or pd.isna(second)):
+        delta = second - first
+        if not relative:
+            result = delta
+        elif not share and first != 0:
+            result = 100 * delta / first
+    return result
+
+
 def comparison_layout():
     return html.Section([
         html.H2('Run comparison'),
@@ -101,10 +113,12 @@ def comparison_view(runs):
         change = relative = '—'
         if len(runs) == 2 and not any(pd.isna(v) for v in values):
             a, b = values
-            delta = b - a
+            delta = change_value(a, b)
             change = display(delta, 'pp' if unit == '%' else unit, True)
-            if unit != '%' and a:
-                relative = display(100 * delta / a, '%', True)
+            relative = display(
+                change_value(a, b, relative=True, share=unit == '%'),
+                '%', True,
+            )
             if delta:
                 styles.append({
                     'if': {'row_index': len(rows), 'column_id': ['Δ', 'Δ %']},

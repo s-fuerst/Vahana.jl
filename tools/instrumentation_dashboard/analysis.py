@@ -172,7 +172,10 @@ def phases(events: pd.DataFrame) -> pd.DataFrame:
     return individual[columns]
 
 
-def transition_summary(events: pd.DataFrame, all_names: list[str], phase: str | list[str], phase_data: pd.DataFrame) -> pd.DataFrame:
+def transition_summary(
+    events: pd.DataFrame, all_names: list[str], phase: str | list[str],
+    phase_data: pd.DataFrame, *, rounded: bool = True,
+) -> pd.DataFrame:
     selected = [phase] if isinstance(phase, str) else phase
     metadata = events.loc[events.label == "apply_total", ["transition_nr", "caller"]].drop_duplicates()
     rows = _selected_phase_rows(phase_data, selected)
@@ -200,10 +203,15 @@ def transition_summary(events: pd.DataFrame, all_names: list[str], phase: str | 
     result = (pd.DataFrame({"Transition": all_names}).set_index("Transition")
               .join(timing).join(shares).join(comm).join(barrier_mean)
               .reset_index())
-    return result.round(2).replace({np.nan: None})
+    if rounded:
+        result = result.round(2)
+    return result.replace({np.nan: None})
 
 
-def selected_summary(events: pd.DataFrame, names: list[str], selected_phases: list[str], phase_data: pd.DataFrame) -> dict | None:
+def selected_summary(
+    events: pd.DataFrame, names: list[str], selected_phases: list[str],
+    phase_data: pd.DataFrame, *, rounded: bool = True,
+) -> dict | None:
     """Recompute aggregates from calls, rather than summing averages or percentages."""
     if not names or not selected_phases:
         return None
@@ -212,26 +220,41 @@ def selected_summary(events: pd.DataFrame, names: list[str], selected_phases: li
         return None
     selected_events = events[events.transition_nr.isin(calls)].copy()
     selected_events["caller"] = "Selected total"
-    summary = transition_summary(selected_events, ["Selected total"], selected_phases, phase_data)
+    summary = transition_summary(
+        selected_events, ["Selected total"], selected_phases, phase_data,
+        rounded=rounded,
+    )
     return summary.iloc[0].to_dict()
 
 
-def transition_totals(events: pd.DataFrame, names: list[str], selected_phases: list[str], phase_data: pd.DataFrame) -> dict | None:
-    """Sum displayed times; retain weighted shares and byte totals."""
-    total = selected_summary(events, names, selected_phases, phase_data)
+def transition_totals(
+    events: pd.DataFrame, names: list[str], selected_phases: list[str],
+    phase_data: pd.DataFrame, *, rounded: bool = True,
+) -> dict | None:
+    """Sum per-transition times; retain weighted shares and byte totals."""
+    total = selected_summary(
+        events, names, selected_phases, phase_data, rounded=rounded,
+    )
     if total is None:
         return None
-    rows = transition_summary(events, names, selected_phases, phase_data)
+    rows = transition_summary(
+        events, names, selected_phases, phase_data, rounded=rounded,
+    )
     for column in (
         "Min phase (ms)", "Mean phase (ms)", "Max phase (ms)",
         "Mean apply barrier (ms)",
     ):
         values = pd.to_numeric(rows[column], errors="coerce")
-        total[column] = round(float(values.sum()), 2) if values.notna().any() else None
+        value = float(values.sum(min_count=1))
+        total[column] = round(value, 2) if rounded else value
+        if np.isnan(value):
+            total[column] = None
     return total
 
 
-def phase_summary(events: pd.DataFrame, phase_data: pd.DataFrame) -> pd.DataFrame:
+def phase_summary(
+    events: pd.DataFrame, phase_data: pd.DataFrame, *, rounded: bool = True,
+) -> pd.DataFrame:
     """Aggregate each phase independently without computing traffic metrics."""
     ids = events.loc[events.label.eq("apply_total"), "transition_nr"]
     data = phase_data[phase_data.transition_nr.isin(ids)]
@@ -243,7 +266,8 @@ def phase_summary(events: pd.DataFrame, phase_data: pd.DataFrame) -> pd.DataFram
         "Calls", "Min phase (ms)", "Mean phase (ms)", "Max phase (ms)",
     ]
     result = result.join(timing_shares(timing_totals(ranked, "phase")))
-    return result.reindex(PHASES).rename_axis("Phase").reset_index().round(2)
+    result = result.reindex(PHASES).rename_axis("Phase").reset_index()
+    return result.round(2) if rounded else result
 
 
 def step_figure(runs: list[tuple[str, pd.DataFrame]], names: list[str], cumulative: bool,

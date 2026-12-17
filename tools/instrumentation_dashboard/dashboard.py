@@ -17,6 +17,9 @@ from analysis import (
     timing_shares, timing_totals, transition_summary, transition_totals,
 )
 from explorer import explorer_layout, register_explorer
+from filter_comparison import (
+    comparison_mode, mode_options, peer_key, table_view, total_view,
+)
 from scaling import cached_measure
 from scaling_view import page_options, register_scaling, scaling_layout
 from run_comparison import comparison_layout, comparison_view, summarize
@@ -161,6 +164,16 @@ def _names(*runs: pd.DataFrame) -> list[str]:
     return sorted({str(c) for run in runs for c in run.loc[run.label == "transition", "caller"] if str(c)})
 
 
+def _filter_paths(first, second, active, mode):
+    mode = comparison_mode(first, second, mode)
+    path, other = (second, first) if active == 2 and second else (first, second)
+    return path, other if mode != "active" else None, mode
+
+
+def _scoped_trace(path, step_range):
+    return scope_steps(get_trace(path), get_phases(path), step_range)
+
+
 def create_dashboard(initial_directory: str | Path, initial_file: str | Path | None = None) -> Dash:
     app = Dash(__name__, title="Vahana instrumentation")
     initial_directory = str(Path(initial_directory).expanduser().resolve())
@@ -199,13 +212,23 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 html.Label("Step or inclusive range (tables and phase plot)"),
                 dcc.Input(id="step-range", type="text", value="all", placeholder="all or 5-7", debounce=True),
                 html.Div(id="step-range-error", style={"color": "#a21d1d"}),
+                html.H2("Table values"),
+                dcc.RadioItems(id="filter-table-mode", value="active",
+                               options=mode_options(False), inline=True),
+                html.P("Δ = Trace 2 minus Trace 1; Δ % is relative to Trace 1. "
+                       "Shares use percentage points (pp) in Δ only. "
+                       "Selected totals are calculated separately for each "
+                       "trace before comparison."),
                 html.H2("Phase selection"),
                 html.P("All three tables show GC, compilation and "
                        "recompilation as shares of rank-local phase time. "
                        "Compilation includes recompilation. Shares are "
                        "duration-weighted. Blank values or dashes mean "
                        "unavailable, not zero."),
-                html.P("Select one or more phases. Pre/Post select the named individual phases; they do not reproduce the former dynamically calculated local-work aggregates. Phase metrics cover all transitions in the active trace and selected steps."),
+                html.P("Select one or more phases. Pre/Post select the named "
+                       "individual phases; they do not reproduce the former "
+                       "dynamically calculated local-work aggregates. Phase "
+                       "metrics cover all transitions in the selected steps."),
                 html.Button("Select all", id="phase-all", n_clicks=0),
                 html.Button("Remove all", id="phase-none", n_clicks=0),
                 html.Button("Pre-transition", id="phase-pre", n_clicks=0),
@@ -213,7 +236,9 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                 dash_table.DataTable(id="phase-table", row_selectable="multi", selected_row_ids=[], data=[], columns=[], sort_action="native", style_table={"overflowX": "auto"}, style_cell={"padding": "7px", "textAlign": "left", "minWidth": "105px"}),
                 html.Div(id="phase-total"),
                 html.H2("Transition selection"),
-                html.P("Select one or more transitions for both plots. Metrics refer to the active trace and selected phases. Apply sent/received covers the entire apply call, not just those phases."),
+                html.P("Select one or more transitions for both plots. "
+                       "Phase metrics use the selected phases. Apply "
+                       "sent/received covers the entire apply call."),
                 html.Button("Select all", id="select-all", n_clicks=0),
                 html.Button("Remove all", id="remove-all", n_clicks=0, style={"marginLeft": "8px"}),
                 dash_table.DataTable(id="transition-table", row_selectable="multi", selected_row_ids=[], data=[], columns=[], sort_action="native", style_table={"overflowX": "auto"}, style_cell={"padding": "7px", "textAlign": "left", "minWidth": "105px"}),
@@ -222,14 +247,16 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
                        "Mean apply barrier time sums barriers per call and "
                        "rank, then averages across calls and ranks. It covers "
                        "the whole apply; missing barriers count as zero. "
-                       "The total sums displayed means and maxima, which may "
-                       "occur in different calls. Bytes are recorded volumes, "
+                       "The total sums per-transition means and maxima, "
+                       "which may occur in different calls. Bytes are volumes, "
                        "not necessarily physical traffic."),
                 html.H2("Rank selection"),
                 html.P("Rank selection affects the phase and agent plots. "
                        "The step comparison and other tables use all ranks. "
                        "Mean phase time sums selected phases per call, then "
-                       "averages over calls. The total averages rank means."),
+                       "averages over calls. The total averages rank means. "
+                       "Rank IDs come from the active trace and are matched "
+                       "by number in comparisons."),
                 html.Button("Select all", id="rank-all", n_clicks=0),
                 html.Button("Remove all", id="rank-none", n_clicks=0, style={"marginLeft": "8px"}),
                 dash_table.DataTable(id="rank-table", row_selectable="multi", selected_row_ids=[], data=[], columns=[], sort_action="native", style_table={"overflowX": "auto"}, style_cell={"padding": "7px", "textAlign": "left", "minWidth": "105px"}),
@@ -396,17 +423,33 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             for name in PAGES
         )
 
-    @app.callback(Output("phase-table", "data"), Output("phase-table", "columns"),
-                  Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"), Input("step-range", "value"))
-    def phase_rows(path1, path2, active, step_range):
-        path = path1 if active == 1 else path2
+    @app.callback(
+        Output("filter-table-mode", "options"),
+        Output("filter-table-mode", "value"),
+        Input("trace-1", "value"), Input("trace-2", "value"),
+    )
+    def filter_modes(path1, path2):
+        comparable = bool(path1 and path2)
+        return mode_options(comparable), no_update if comparable else "active"
+
+    @app.callback(
+        Output("phase-table", "data"), Output("phase-table", "columns"),
+        Input("trace-1", "value"), Input("trace-2", "value"),
+        Input("active-trace", "value"), Input("step-range", "value"),
+        Input("filter-table-mode", "value"),
+    )
+    def phase_rows(path1, path2, active, step_range, mode="active"):
+        path, other_path, mode = _filter_paths(path1, path2, active, mode)
         if not path:
             return [], []
         try:
-            events, phase_data = scope_steps(get_trace(path), get_phases(path), step_range)
-            data = phase_summary(events, phase_data)
-            data["id"] = data.Phase
-            return data.to_dict("records"), [{"name": c, "id": c} for c in data.columns if c != "id"]
+            data = phase_summary(*_scoped_trace(path, step_range),
+                                 rounded=mode == "active")
+            other = None
+            if other_path:
+                other = phase_summary(*_scoped_trace(other_path, step_range),
+                                      rounded=False)
+            return table_view(data, list(data.columns), other, active, mode)
         except ValueError:
             return no_update, no_update
         except Exception:
@@ -438,65 +481,108 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
         indices = [i for i, row in enumerate(data) if row["id"] in chosen]
         return indices, [data[i]["id"] for i in indices], {"clicks": clicks}
 
-    def total_table(label, row, columns):
-        if row is None:
-            return html.P(f"{label}: no selected data.")
-        return html.Table([
-            html.Thead(html.Tr([html.Th(c) for c in columns])),
-            html.Tbody(html.Tr([html.Td(label if c in ("Transition", "Phase", "Rank") else
-                                        ("—" if pd.isna(row.get(c)) else row.get(c))) for c in columns])),
-        ], style={"width": "100%", "textAlign": "left", "background": "#eef5f2", "marginBottom": "12px"})
-
-    @app.callback(Output("phase-total", "children"), Output("transition-total", "children"),
-                  Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"),
-                  Input("phase-table", "selected_row_ids"),
-                  Input("transition-table", "selected_row_ids"),
-                  Input("step-range", "value"), Input("page", "value"))
+    @app.callback(
+        Output("phase-total", "children"),
+        Output("transition-total", "children"),
+        Input("trace-1", "value"), Input("trace-2", "value"),
+        Input("active-trace", "value"),
+        Input("phase-table", "selected_row_ids"),
+        Input("transition-table", "selected_row_ids"),
+        Input("step-range", "value"), Input("page", "value"),
+        Input("filter-table-mode", "value"),
+    )
     def totals(path1, path2, active, selected_phases, selected_names,
-               step_range, page="filters"):
+               step_range, page="filters", mode="active"):
         if page != "filters":
             raise PreventUpdate
-        path = path1 if active == 1 else path2
+        path, other_path, mode = _filter_paths(path1, path2, active, mode)
         common = ["Mean phase (ms)", "Max phase (ms)", *SHARES.values()]
         phase_cols = ["Phase", *common]
         transition_cols = ["Transition", *common, "Apply sent (MiB)",
                            "Apply received (MiB)", "Mean apply barrier (ms)"]
-        if not path:
-            return total_table("Selected phases", None, phase_cols), total_table("Selected transitions", None, transition_cols)
+
+        def aggregate(trace_path):
+            phase_total = transition_total = None
+            if trace_path:
+                events, data = _scoped_trace(trace_path, step_range)
+                names = events.loc[events.label == "apply_total", "caller"]
+                selected = selected_phases or []
+                rounded = mode == "active"
+                phase_total = selected_summary(
+                    events, names.unique().tolist(), selected, data,
+                    rounded=rounded,
+                )
+                transition_total = transition_totals(
+                    events, selected_names or [], selected, data,
+                    rounded=rounded,
+                )
+            return phase_total, transition_total
+
         try:
-            events, data = scope_steps(get_trace(path), get_phases(path), step_range)
-            names = events.loc[events.label == "apply_total", "caller"].drop_duplicates().tolist()
-            phase_total = selected_summary(events, names, selected_phases or [], data)
-            transition_total = transition_totals(events, selected_names or [], selected_phases or [], data)
-            return total_table("Selected phases", phase_total, phase_cols), total_table("Selected transitions", transition_total, transition_cols)
+            phase, transition = aggregate(path)
+            other_phase, other_transition = aggregate(other_path)
+            return (
+                total_view("Selected phases", phase_cols, phase, other_phase,
+                           active, mode),
+                total_view("Selected transitions", transition_cols, transition,
+                           other_transition, active, mode),
+            )
         except ValueError:
             return no_update, no_update
         except Exception as exc:
-            return html.P(f"Unable to calculate phase total: {exc}"), html.P(f"Unable to calculate transition total: {exc}")
+            return (html.P(f"Unable to calculate phase total: {exc}"),
+                    html.P(f"Unable to calculate transition total: {exc}"))
 
-    @app.callback(Output("transition-table", "data"), Output("transition-table", "columns"), Output("agent-transition", "options"), Output("agent-transition", "value"), Output("agent-type", "options"), Output("agent-type", "value"), Output("load-error", "children"), Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"), Input("phase-table", "selected_row_ids"), Input("step-range", "value"), State("agent-transition", "value"), State("agent-type", "value"))
-    def load_controls(path1, path2, active, phase, step_range, current_transition=None, current_type=None):
+    @app.callback(
+        Output("transition-table", "data"),
+        Output("transition-table", "columns"),
+        Output("agent-transition", "options"),
+        Output("agent-transition", "value"), Output("agent-type", "options"),
+        Output("agent-type", "value"), Output("load-error", "children"),
+        Input("trace-1", "value"), Input("trace-2", "value"),
+        Input("active-trace", "value"),
+        Input("phase-table", "selected_row_ids"),
+        Input("step-range", "value"), Input("filter-table-mode", "value"),
+        State("agent-transition", "value"), State("agent-type", "value"),
+    )
+    def load_controls(path1, path2, active, phase, step_range, mode="active",
+                      current_transition=None, current_type=None):
         if not path1:
             return [], [], [], None, [], None, ""
         try:
-            runs = [get_trace(p) for p in (path1, path2) if p]
-            path = path2 if active == 2 and path2 else path1
-            events = runs[-1] if active == 2 else runs[0]
-            filtered_events, filtered_phases = scope_steps(
-                events, get_phases(path), step_range,
+            runs = {p: get_trace(p) for p in (path1, path2) if p}
+            names = _names(*runs.values())
+            path, other_path, mode = _filter_paths(path1, path2, active, mode)
+
+            def summary(trace_path):
+                events, phase_data = scope_steps(
+                    runs[trace_path], get_phases(trace_path), step_range,
+                )
+                return transition_summary(
+                    events, names, phase or [], phase_data,
+                    rounded=mode == "active",
+                )
+
+            data = summary(path)
+            other = summary(other_path) if other_path else None
+            rows, columns = table_view(
+                data, list(data.columns), other, active, mode,
             )
-            data = transition_summary(
-                filtered_events, _names(*runs), phase or [], filtered_phases,
-            )
-            data["id"] = data.Transition
+            events = runs[path]
             transitions = events[events.label == "transition"]
             nrs = sorted(int(x) for x in transitions.transition_nr.unique())
             types = sorted(str(x) for x in transitions["type"].unique() if str(x))
-            transition_value = current_transition if current_transition in nrs else (nrs[0] if nrs else None)
-            type_value = current_type if current_type in types else (types[0] if types else None)
-            return data.to_dict("records"), [{"name": c, "id": c} for c in data.columns if c != "id"], [{"label": str(n), "value": n} for n in nrs], transition_value, [{"label": t, "value": t} for t in types], type_value, ""
+            nr = current_transition if current_transition in nrs else next(
+                iter(nrs), None,
+            )
+            agent_type = current_type if current_type in types else next(
+                iter(types), None,
+            )
+            nr_options = [{"label": str(n), "value": n} for n in nrs]
+            type_options = [{"label": t, "value": t} for t in types]
+            return rows, columns, nr_options, nr, type_options, agent_type, ""
         except ValueError as exc:
-            return no_update, no_update, no_update, no_update, no_update, no_update, str(exc)
+            return (*([no_update] * 6), str(exc))
         except Exception as exc:
             return [], [], [], None, [], None, f"Cannot load trace: {exc}"
 
@@ -525,36 +611,62 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             "paths": paths, "clicks": clicks, "remove_clicks": remove_clicks,
         }
 
-    @app.callback(Output("rank-table", "data"), Output("rank-table", "columns"),
-                  Input("trace-1", "value"), Input("trace-2", "value"), Input("active-trace", "value"),
-                  Input("phase-table", "selected_row_ids"), Input("transition-table", "selected_row_ids"), Input("step-range", "value"))
-    def rank_rows(path1, path2, active, selected_phases, selected_names, step_range):
-        path = path1 if active == 1 else path2
+    rank_columns = ["Rank", "Mean phase (ms)", *SHARES.values()]
+
+    @app.callback(
+        Output("rank-table", "data"), Output("rank-table", "columns"),
+        Input("trace-1", "value"), Input("trace-2", "value"),
+        Input("active-trace", "value"),
+        Input("phase-table", "selected_row_ids"),
+        Input("transition-table", "selected_row_ids"),
+        Input("step-range", "value"), Input("filter-table-mode", "value"),
+    )
+    def rank_rows(path1, path2, active, selected_phases, selected_names,
+                  step_range, mode="active"):
+        path, other_path, mode = _filter_paths(path1, path2, active, mode)
         if not path:
             return [], []
-        try:
-            all_events = get_trace(path)
-            ranks = pd.DataFrame({"Rank": sorted(int(r) for r in all_events["rank"].unique())})
-            events, phase_data = scope_steps(all_events, get_phases(path), step_range)
-            calls = events.loc[(events.label == "apply_total") & events.caller.isin(selected_names or []), "transition_nr"].unique()
+
+        def summary(trace_path):
+            all_events = get_trace(trace_path)
+            ranks = sorted(int(r) for r in all_events["rank"].unique())
+            events, phase_data = scope_steps(
+                all_events, get_phases(trace_path), step_range,
+            )
+            calls = events.loc[
+                events.label.eq("apply_total")
+                & events.caller.isin(selected_names or []), "transition_nr",
+            ].unique()
             rows = _selected_phase_rows(phase_data, selected_phases or [])
             rows = rows[rows.transition_nr.isin(calls)]
             totals = timing_totals(rows, "rank")
-            summary = totals.join(timing_shares(totals).round(2))
+            summary = totals.join(timing_shares(totals))
             summary["_calls"] = rows.groupby("rank").transition_nr.nunique()
             summary = summary.rename_axis("Rank").reset_index().rename(
-                columns={"duration_ms": "_duration"}
+                columns={"duration_ms": "_duration"},
             )
-            data = ranks.merge(summary, on="Rank", how="left")
-            data["_mean"] = data["_duration"] / data["_calls"].replace(0, float("nan"))
-            # Use the same scalar rounding as the selected-ranks total.
-            data["Mean phase (ms)"] = data["_mean"].map(
-                lambda value: round(float(value), 2)
+            data = pd.DataFrame({"Rank": ranks}).merge(
+                summary, on="Rank", how="left",
             )
-            data["id"] = data.Rank
-            data = data.astype(object).where(pd.notna(data), None)
-            columns = ["Rank", "Mean phase (ms)", *SHARES.values()]
-            return data.to_dict("records"), [{"name": c, "id": c} for c in columns]
+            data["_mean"] = data["_duration"] / data["_calls"].replace(
+                0, float("nan"),
+            )
+            data["Mean phase (ms)"] = data["_mean"]
+            if mode == "active":
+                share_columns = list(SHARES.values())
+                data[share_columns] = data[share_columns].round(2)
+                data["Mean phase (ms)"] = data["_mean"].map(
+                    lambda value: round(float(value), 2),
+                )
+            return data
+
+        try:
+            data = summary(path)
+            other = summary(other_path) if other_path else None
+            return table_view(
+                data, rank_columns, other, active, mode,
+                peer_fields=("_duration", "_mean", *SHARES),
+            )
         except ValueError:
             return no_update, no_update
         except Exception:
@@ -579,21 +691,41 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             indices = [i for i, row in enumerate(data) if row["id"] in chosen]
         return indices, [data[i]["id"] for i in indices], {"path": path, "all": all_clicks, "none": none_clicks}
 
-    @app.callback(Output("rank-total", "children"), Input("rank-table", "data"), Input("rank-table", "selected_row_ids"))
-    def rank_total(data, selected):
-        rows = [row for row in (data or []) if row["id"] in (selected or [])]
-        measured = [row for row in rows if row.get("_duration") is not None]
-        if not measured:
+    @app.callback(
+        Output("rank-total", "children"),
+        Input("rank-table", "data"), Input("rank-table", "selected_row_ids"),
+        State("active-trace", "value"), State("filter-table-mode", "value"),
+    )
+    def rank_total(data, selected, active=1, mode="active"):
+        chosen = set(selected or [])
+        rows = [row for row in (data or []) if row["id"] in chosen]
+        peer_duration = peer_key("_duration")
+        comparing = mode != "active" and any(peer_duration in r for r in rows)
+
+        def aggregate(peer=False):
+            duration_key = peer_duration if peer else "_duration"
+            mean_key = peer_key("_mean") if peer else "_mean"
+            measured = [r for r in rows if r.get(duration_key) is not None]
+            result = None
+            if measured:
+                duration = sum(r[duration_key] for r in measured)
+                mean = sum(r[mean_key] for r in measured) / len(measured)
+                result = {"Mean phase (ms)": mean}
+                for column, title in SHARES.items():
+                    key = peer_key(column) if peer else column
+                    values = [r.get(key) for r in measured]
+                    if duration and all(pd.notna(v) for v in values):
+                        result[title] = 100 * sum(values) / duration
+                if not comparing:
+                    result = {c: round(v, 2) for c, v in result.items()}
+            return result
+
+        result = aggregate()
+        other = aggregate(peer=True) if comparing else None
+        if result is None and other is None:
             return html.P("Selected ranks: no phase data.")
-        duration = sum(row["_duration"] for row in measured)
-        mean = sum(row["_mean"] for row in measured) / len(measured)
-        result = {"Mean phase (ms)": round(mean, 2)}
-        for column, title in SHARES.items():
-            values = [row.get(column) for row in measured]
-            if duration and all(pd.notna(v) for v in values):
-                result[title] = round(100 * sum(values) / duration, 2)
-        return total_table("Selected ranks (mean)", result,
-                           ["Rank", "Mean phase (ms)", *SHARES.values()])
+        return total_view("Selected ranks (mean)", rank_columns, result, other,
+                          active, mode if comparing else "active")
 
     @app.callback(
         Output("step-plot", "figure"), Output("phase-plot", "figure"),

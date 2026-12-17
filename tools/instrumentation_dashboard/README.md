@@ -43,3 +43,8 @@ once in a temporary directory, and removes them after the suite. Julia, MPI.jl's
 `--split` to convert generated shared traces to rank-split files before testing;
 natively rank-split traces are used unchanged. Override `JULIA`, `MPIEXECJL`,
 or `VAHANA_PROJECT` if needed.
+
+To include the Chromium test for sidebar trace selection, run
+`uv run --group browser python run_tests.py`. The test uses system Chromium if
+installed; otherwise run `uv run --group browser playwright install chromium`.
+Without Playwright or Chromium the browser test is skipped.

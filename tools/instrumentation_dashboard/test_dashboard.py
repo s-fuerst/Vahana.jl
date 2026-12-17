@@ -264,7 +264,7 @@ class DashboardTests(unittest.TestCase):
             self.assertIs(phase_rows(*args, "bad")[0], no_update)
             self.assertIs(rank_rows(*args, ["transition"], names, "bad")[0], no_update)
             self.assertIs(controls(*args, ["transition"], "bad")[0], no_update)
-            preserved = controls(*args, ["transition"], "1", 2, "A1")
+            preserved = controls(*args, ["transition"], "1", "active", 2, "A1")
             self.assertEqual(preserved[3], 2)
             self.assertEqual(preserved[5], "A1")
 

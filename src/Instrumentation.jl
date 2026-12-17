@@ -398,10 +398,27 @@ const InstGCDecision = @NamedTuple{
     inefficient_full::Bool, fallback_active::Bool
 }
 
+struct InstMemorySample
+    # World rank that recorded the sample.
+    rank::Int32
+    # Node number within this run.
+    node::Int32
+    # Simulation step, or -1 if unavailable.
+    step::Int64
+    # Zero-based number of the completed apply! call.
+    transition_nr::Int64
+    # Estimated Julia heap size on this rank in bytes.
+    heap_bytes::Int64
+    # Available physical RAM in bytes, or -1 on non-leader ranks.
+    node_available_bytes::Int64
+end
+
 mutable struct Instrumentation
     events::Vector{InstEvent}
     # Rank-local observations, one per synchronized GC decision.
     gc_decisions::Vector{InstGCDecision}
+    # Memory samples taken after completed apply! calls.
+    memory_samples::Vector{InstMemorySample}
     # copied into the events at _inst_end!; after apply! -> nothing
     current_caller::Union{Nothing, Symbol}   
     # event context (default :none)
@@ -412,8 +429,8 @@ mutable struct Instrumentation
     stack::Vector{InstStackEntry}
 
     function Instrumentation()
-        new(InstEvent[], InstGCDecision[], nothing, :none,
-            Dict{Any, Symbol}(), InstStackEntry[])
+        new(InstEvent[], InstGCDecision[], InstMemorySample[], nothing,
+            :none, Dict{Any, Symbol}(), InstStackEntry[])
     end
 end
 
@@ -554,6 +571,24 @@ end
                                      allocated_bytes,
                                      gc_pauses,
                                      gc_full_sweeps))
+    end
+    nothing
+end
+
+@inline function _inst_apply_memory!(sim)
+    if instrumentation_enabled()
+        inst = sim.instrumentation
+        event = last(inst.events)
+        heap = Base.gc_live_bytes()
+        available = if mpi.shmrank == 0
+            Int64(ccall(:uv_get_free_memory, UInt64, ()))
+        else
+            Int64(-1)
+        end
+        push!(inst.memory_samples, InstMemorySample(
+            event.rank, Int32(mpi.node), event.step, event.transition_nr,
+            heap, available,
+        ))
     end
     nothing
 end
@@ -817,7 +852,7 @@ end
 # Version of the /instrumentation metadata schema (enum-name attributes and
 # format_version). Bump when the /instrumentation layout or the
 # enum-to-integer mapping changes.
-const INST_FORMAT_VERSION = 15
+const INST_FORMAT_VERSION = 16
 
 """Enum member names without their declaration prefix (`EL_`, `EC_`, `EK_`),
 in declaration order"""
@@ -919,6 +954,7 @@ function write_instrumentation(sim::Simulation)
         _inst_write_gc_decisions(gid, sim)
     end
 
+    _inst_write_apply_memory(gid, sim)
     flush(fid)
     nothing
 end
@@ -935,6 +971,22 @@ function _inst_write_rows(gid, name, sum_n, rows, start_idx, last_idx)
         if !isempty(rows)
             dset[start_idx:last_idx] = rows
         end
+    end
+    nothing
+end
+
+function _inst_write_apply_memory(gid, sim)
+    rows = sim.instrumentation.memory_samples
+    n_local = Int64(length(rows))
+    total, start = if parallel_write()
+        counts, displace = calc_displace(n_local)
+        (sum(counts), displace[mpi.rank + 1] + 1)
+    else
+        (n_local, 1)
+    end
+    if total > 0
+        _inst_write_rows(gid, "apply_memory", total, rows,
+                         start, start + n_local - 1)
     end
     nothing
 end
