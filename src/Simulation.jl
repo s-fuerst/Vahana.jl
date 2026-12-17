@@ -269,15 +269,21 @@ set independently from the numbering of the hdf5 files.
 
 The optional `gc_strategy` keyword controls synchronized garbage collection
 across MPI ranks to reduce waiting times caused by independent collections.
-Supported values are `:off` (default) and `:both` (synchronize incremental
-and full collections). With `:both`, Vahana disables Julia's GC after its
-first explicit collection, until fallback or `finish_simulation!`.
+Supported values are `:off` (default), `:both` (Vahana's scheduling
+heuristics), and `:julia` (Julia's own GC policy at MPI checkpoints).
+The `:julia` strategy requires one Julia thread per rank. At each checkpoint,
+if any rank has recorded deferred GC allocations, all ranks collect in
+Julia's automatic mode. Julia chooses the sweep type independently per rank.
+This strategy does not set a heap budget or predict future allocations.
+With `:both`, Vahana disables Julia's GC after its first explicit collection,
+until fallback or `finish_simulation!`.
 `gc_settings.initial_collection` selects the optional collection at the
 first `apply!`, independently of the strategy and rank count.
 
 The optional `gc_settings` keyword accepts a [`GCSettings`](@ref)
-instance to customize the scheduling heuristics. Both keywords have no
-effect in single-rank simulations.
+instance to customize the `:both` scheduling heuristics. The `:julia`
+strategy uses only `initial_collection`. Neither strategy synchronizes
+collections in single-rank simulations.
 
 `agent_storage_reserve` controls how much extra capacity Vahana
 reserves when resizing agent storage. The default is `0.25` (25%).
@@ -366,7 +372,7 @@ function create_simulation(model::Model,
         # be removed in finish_simulation.
         external = Dict{Any, Any}(),
         instrumentation = Instrumentation(),
-        gc_runtime = GCRuntime($(QuoteNode(gc_strategy)), $gc_settings),
+        gc_runtime = make_gc_runtime($(QuoteNode(gc_strategy)), $gc_settings),
         agent_storage_reserve = $growth
     )
 
@@ -626,7 +632,7 @@ function copy_simulation(sim)
 
     copy = deepcopy(sim)
 
-    copy.gc_runtime = GCRuntime(
+    copy.gc_runtime = make_gc_runtime(
         sim.gc_runtime.strategy,
         sim.gc_runtime.settings
     )
@@ -693,7 +699,9 @@ Returns the `globals` of the simulation.
 function finish_simulation!(sim)
     _log_info(sim, "<Begin> finish_simulation!")
 
-    if sim.gc_runtime.strategy != :off
+    if sim.gc_runtime.strategy === :julia
+        GC.enable(true)
+    elseif sim.gc_runtime.strategy != :off
         GC.enable(true)
         gc_enable_auto_full_collection!(GCJuliaAPI(), true)
     end
@@ -905,16 +913,25 @@ function apply!(sim::Simulation,
     _inst_set_context!(sim, :apply, func)
 
     runtime = sim.gc_runtime
-    gc_active = runtime.strategy != :off
+    gc_julia = runtime.strategy === :julia
+    gc_active = runtime.strategy === :both
     gc_initial = !runtime.initialized
 
     if gc_initial
-        gc_init!(sim)
+        if gc_julia
+            gc_julia_init!(sim)
+        else
+            gc_init!(sim)
+        end
     end
 
     _inst_begin!(sim, :apply_total)
 
-    if gc_active
+    if gc_julia
+        if !gc_initial
+            gc_julia_checkpoint!(sim, GCPrepare)
+        end
+    elseif gc_active
         stats = get!(GCTransitionStats, runtime.stats, typeof(func))
 
         if !gc_initial
@@ -1008,7 +1025,9 @@ function apply!(sim::Simulation,
         end
     end
 
-    if gc_active
+    if gc_julia
+        gc_julia_checkpoint!(sim, GCTransition)
+    elseif gc_active
         measurement = gc_measurement(gc_before, GCSnapshot())
         gc_update!(runtime, stats.prepare, measurement)
 
@@ -1041,7 +1060,9 @@ function apply!(sim::Simulation,
         _log_debug(sim, "<End> tf_call!")
     end
     
-    if gc_active
+    if gc_julia
+        gc_julia_checkpoint!(sim, GCFinish)
+    elseif gc_active
         measurement = gc_measurement(gc_before, GCSnapshot())
         gc_update!(runtime, stats.transition, measurement)
 

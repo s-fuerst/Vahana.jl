@@ -211,6 +211,7 @@ include("EdgeMethods.jl")
 include("AgentMethods.jl")
 
 include("GarbageCollection.jl")
+include("JuliaGarbageCollection.jl")
 
 include("Simulation.jl")
 include("Global.jl")

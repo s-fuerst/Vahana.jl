@@ -135,6 +135,7 @@ end
     EL_gc_allreduce_minor
     EL_gc_allreduce_full
     EL_gc_allreduce_fallback
+    EL_gc_julia
 end
 
 # ---------------------------------------------------------------------------
@@ -260,6 +261,7 @@ const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
     :gc_allreduce_minor => EL_gc_allreduce_minor,
     :gc_allreduce_full  => EL_gc_allreduce_full,
     :gc_allreduce_fallback => EL_gc_allreduce_fallback,
+    :gc_julia           => EL_gc_julia,
 )
 
 # Per-agent timing accumulator used only when diagnostic instrumentation is
