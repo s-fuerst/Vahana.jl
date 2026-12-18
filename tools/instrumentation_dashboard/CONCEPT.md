@@ -31,9 +31,19 @@ including waiting and receiving. Sent bytes are recorded buffer volumes,
 not network traffic. Deltas are Trace 2 minus Trace 1; shares use percentage
 points. Relative changes are omitted for a zero baseline.
 
-## MPI shared memory
+## Memory
 
-The Memory page shows bytes allocated and freed per recorded transition for
+The Memory page uses the active trace, independently of plot filters. After
+`apply!`, each recorded rank contributes a Julia heap estimate. The heap plot
+shows the median and range of available rank samples and can overlay individual
+ranks. This is GC-managed heap, not resident memory or allocation volume.
+Available physical RAM is recorded once per node and is not constrained by the
+job's memory limit. The dashboard plots selected nodes separately, starting
+with up to eight, rather than summing them. Both plots use transition numbers
+and make no claim that ranks or nodes were sampled at the same instant. Old
+traces without `/instrumentation/apply_memory` still show MPI shared memory.
+
+The MPI shared-memory plots show allocated and freed bytes per transition for
 MPI shared windows requested by Vahana. This is reserved capacity including
 spare slots, not resident memory or MPI's internal transport buffers. Each
 rank records only its own segment, so shared views do not multiply counts.

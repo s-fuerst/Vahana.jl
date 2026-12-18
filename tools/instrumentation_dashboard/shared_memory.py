@@ -6,6 +6,8 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from apply_memory import apply_memory_layout
+
 
 _MIB = 1024**2
 
@@ -50,6 +52,7 @@ def shared_memory_layout():
             "on the Traces page. Plot filters do not apply here."
         ),
         html.Div(id="shared-memory-content"),
+        apply_memory_layout(),
     ], style={"display": "none"})
 
 

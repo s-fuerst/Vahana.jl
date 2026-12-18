@@ -16,6 +16,7 @@ from analysis import (
     phases, phase_figure, phase_summary, selected_summary, step_figure,
     timing_shares, timing_totals, transition_summary, transition_totals,
 )
+from apply_memory import load_apply_memory, register_apply_memory
 from explorer import explorer_layout, register_explorer
 from filter_comparison import (
     comparison_mode, mode_options, peer_key, table_view, total_view,
@@ -127,6 +128,7 @@ def _cached_trace(path: str, files: tuple[tuple[str, int, int], ...]) -> pd.Data
 _trace_lock = Lock()
 _phase_lock = Lock()
 _init_lock = Lock()
+_apply_memory_lock = Lock()
 
 
 def get_trace(path: str) -> pd.DataFrame:
@@ -152,6 +154,17 @@ def _cached_init(path, files):
 def get_init(path):
     with _init_lock:
         return _cached_init(*_signature(path))
+
+
+@lru_cache(maxsize=4)
+def _cached_apply_memory(path, files):
+    return load_apply_memory(path)
+
+
+def get_apply_memory(path):
+    signature = _signature(path)
+    with _apply_memory_lock:
+        return _cached_apply_memory(*signature)
 
 
 def get_phases(path: str) -> pd.DataFrame:
@@ -368,6 +381,7 @@ def create_dashboard(initial_directory: str | Path, initial_file: str | Path | N
             return False, str(exc)
     register_initialization(app, get_init)
     register_shared_memory(app, get_trace)
+    register_apply_memory(app, get_apply_memory)
     register_gc(app, get_trace, parse_step_range)
     register_scaling(app, PAGES,
                      cached_measure(_signature, get_trace, get_phases),

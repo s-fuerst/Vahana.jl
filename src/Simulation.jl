@@ -225,8 +225,7 @@ num_agenttypes(sim) = length(sim.typeinfos.nodes_types)
     create_simulation(model::Model, params = nothing, globals = nothing;
                       name = model.name, filename = name,
                       overwrite_file = true, logging = false,
-                      debug = false, gc_strategy = :off,
-                      gc_settings = GCSettings(),
+                      debug = false, synchronized_gc = false,
                       agent_storage_reserve = 0.25)
 
 Creates and return a new simulation object, which stores the complete state 
@@ -267,26 +266,11 @@ As with the hdf5 files, overwrite_file `the` keyword determines
 whether the log files are overwritten or numbered. The numbering is
 set independently from the numbering of the hdf5 files.
 
-The optional `gc_strategy` keyword controls synchronized garbage collection
-across MPI ranks to reduce waiting times caused by independent collections.
-Supported values are `:off` (default), `:both` (Vahana's scheduling
-heuristics), and `:julia` (Julia's own GC policy at MPI checkpoints).
-The `:julia` strategy requires one Julia thread per rank and runtime
-support for controlling automatic full sweeps. If any rank has recorded
-deferred GC allocations, all ranks collect in Julia's automatic mode with
-full sweeps disabled. If a rank's heap remains above 80% of Julia's
-configured memory ceiling after that collection, and has grown since the
-last full sweep, all ranks run a full sweep. This strategy does not
-predict future allocations.
-With `:both`, Vahana disables Julia's GC after its first explicit collection,
-until fallback or `finish_simulation!`.
-`gc_settings.initial_collection` selects the optional collection at the
-first `apply!`, independently of the strategy and rank count.
-
-The optional `gc_settings` keyword accepts a [`GCSettings`](@ref)
-instance to customize the `:both` scheduling heuristics. The `:julia`
-strategy uses only `initial_collection`. Neither strategy synchronizes
-collections in single-rank simulations.
+Set `synchronized_gc = true` to coordinate garbage collection across MPI
+ranks at transition checkpoints. The default is `false`, and single-rank
+simulations always use Julia's normal GC scheduling. Use the same setting
+on all ranks. Vahana does not force an initial collection in
+`finish_init!` or before the first transition.
 
 `agent_storage_reserve` controls how much extra capacity Vahana
 reserves when resizing agent storage. The default is `0.25` (25%).
@@ -312,8 +296,7 @@ function create_simulation(model::Model,
                            name = model.name,
                            filename = name, overwrite_file = true,
                            logging = false, debug = false,
-                           gc_strategy::Symbol = :off,
-                           gc_settings::GCSettings = GCSettings(),
+                           synchronized_gc::Bool = false,
                            agent_storage_reserve::Real = 0.25
                            ) where {P, G}
 
@@ -375,7 +358,7 @@ function create_simulation(model::Model,
         # be removed in finish_simulation.
         external = Dict{Any, Any}(),
         instrumentation = Instrumentation(),
-        gc_runtime = make_gc_runtime($(QuoteNode(gc_strategy)), $gc_settings),
+        gc_runtime = GCRuntime($synchronized_gc),
         agent_storage_reserve = $growth
     )
 
@@ -635,10 +618,7 @@ function copy_simulation(sim)
 
     copy = deepcopy(sim)
 
-    copy.gc_runtime = make_gc_runtime(
-        sim.gc_runtime.strategy,
-        sim.gc_runtime.settings
-    )
+    copy.gc_runtime = GCRuntime(sim.gc_runtime.synchronized_gc)
     filter!(e -> e.kind != EK_shared_memory, copy.instrumentation.events)
     # we also copied the MPI windows, so the copy points to the same
     # memory as the original. So this needs to be fixed.
@@ -702,10 +682,7 @@ Returns the `globals` of the simulation.
 function finish_simulation!(sim)
     _log_info(sim, "<Begin> finish_simulation!")
 
-    if sim.gc_runtime.strategy != :off
-        GC.enable(true)
-        gc_enable_auto_full_collection!(GCJuliaAPI(), true)
-    end
+    gc_julia_finish!(sim.gc_runtime)
 
     if ! MPI.Finalized()
         _free_memory!(sim)
@@ -913,33 +890,18 @@ function apply!(sim::Simulation,
     # instrumentation: set caller/context and open the top-level event
     _inst_set_context!(sim, :apply, func)
 
-    runtime = sim.gc_runtime
-    gc_julia = runtime.strategy === :julia
-    gc_active = runtime.strategy === :both
-    gc_initial = !runtime.initialized
+    gc_runtime = sim.gc_runtime
+    gc_active = gc_runtime.synchronized_gc
+    gc_initial = gc_active && gc_runtime.gc_budget === nothing
 
     if gc_initial
-        if gc_julia
-            gc_julia_init!(sim)
-        else
-            gc_init!(sim)
-        end
+        gc_julia_init!(gc_runtime)
     end
 
     _inst_begin!(sim, :apply_total)
 
-    if gc_julia
-        if !gc_initial
-            gc_julia_checkpoint!(sim, GCPrepare)
-        end
-    elseif gc_active
-        stats = get!(GCTransitionStats, runtime.stats, typeof(func))
-
-        if !gc_initial
-            gc_collect!(sim, stats.prepare, GCPrepare)
-        end
-
-        gc_before = GCSnapshot()
+    if gc_active && !gc_initial
+        gc_julia_checkpoint!(sim, GCPrepare)
     end
 
     # must be set to true before prepare_read! (as this calls add_edge!)
@@ -1026,14 +988,8 @@ function apply!(sim::Simulation,
         end
     end
 
-    if gc_julia
+    if gc_active
         gc_julia_checkpoint!(sim, GCTransition)
-    elseif gc_active
-        measurement = gc_measurement(gc_before, GCSnapshot())
-        gc_update!(runtime, stats.prepare, measurement)
-
-        gc_collect!(sim, stats.transition, GCTransition)
-        gc_before = GCSnapshot()
     else
         _inst_barrier(sim, MPI.COMM_WORLD)
     end
@@ -1061,14 +1017,8 @@ function apply!(sim::Simulation,
         _log_debug(sim, "<End> tf_call!")
     end
     
-    if gc_julia
+    if gc_active
         gc_julia_checkpoint!(sim, GCFinish)
-    elseif gc_active
-        measurement = gc_measurement(gc_before, GCSnapshot())
-        gc_update!(runtime, stats.transition, measurement)
-
-        gc_collect!(sim, stats.finish, GCFinish)
-        gc_before = GCSnapshot()
     else
         _inst_barrier(sim, MPI.COMM_WORLD)
     end
@@ -1127,11 +1077,6 @@ function apply!(sim::Simulation,
     end
 
     sim.intransition = false
-
-    if gc_active
-        measurement = gc_measurement(gc_before, GCSnapshot())
-        gc_update!(runtime, stats.finish, measurement)
-    end
 
     # close the apply event BEFORE incrementing num_transitions (invariant, see
     # top of apply!): the :apply_total event and all children must carry the
