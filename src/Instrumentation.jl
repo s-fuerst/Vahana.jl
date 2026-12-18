@@ -136,6 +136,9 @@ end
     EL_gc_allreduce_full
     EL_gc_allreduce_fallback
     EL_gc_julia
+    EL_cell_halo_expand
+    EL_cell_halo_match
+    EL_cell_halo_pack
 end
 
 # ---------------------------------------------------------------------------
@@ -262,6 +265,9 @@ const _EVENT_LABEL_BY_SYMBOL = Dict{Symbol, EventLabel}(
     :gc_allreduce_full  => EL_gc_allreduce_full,
     :gc_allreduce_fallback => EL_gc_allreduce_fallback,
     :gc_julia           => EL_gc_julia,
+    :cell_halo_expand => EL_cell_halo_expand,
+    :cell_halo_match => EL_cell_halo_match,
+    :cell_halo_pack => EL_cell_halo_pack,
 )
 
 # Per-agent timing accumulator used only when diagnostic instrumentation is

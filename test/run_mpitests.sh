@@ -35,6 +35,15 @@ echo "======================"
 mpiexecjl -n 4 julia --project mpi/test_geometric_neighborhood.jl
 
 echo
+echo "Cell Halo BitVector"
+echo "==================="
+
+for ranks in 1 2 5; do
+    mpiexecjl --project=.. -n "$ranks" julia --project=.. \
+        mpi/test_cell_halo_bitvector.jl || exit 1
+done
+
+echo
 echo "Random Neighborhood"
 echo "==================="
 mpiexecjl -n 3 julia --project mpi/test_random_neighborhood.jl

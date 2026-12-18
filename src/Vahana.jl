@@ -198,6 +198,7 @@ include("geom_backends/CellList.jl")
 include("geom_backends/NodeSharedCellList.jl")
 include("geom_backends/SingleRankCellList.jl")
 include("geom_backends/CellHalo.jl")
+include("geom_backends/CellHaloBitVector.jl")
 
 include("RandomNeighborhood.jl")
 include("ModelTypes.jl")
